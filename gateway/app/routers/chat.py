@@ -37,6 +37,7 @@ from gateway.app.services.pii_engine import (
     RedactionVault,
     assert_no_raw_leaks,
     redact_pii,
+    sweep_vault_literals,
 )
 from gateway.app.services.privacy_router import (
     decide_route,
@@ -368,6 +369,9 @@ async def send_chat_message(
                 (now, payload.conversation_id),
             )
 
+    routing_mode_norm = (payload.routing_mode or "auto").lower().strip()
+    explicit_cloud = routing_mode_norm == "cloud" or bool(payload.force_cloud)
+
     history = [{"role": r["role"], "content": r["content"]} for r in prior_rows]
     requested_model = _get_default_local_model(payload.model_slug)
 
@@ -453,6 +457,14 @@ async def send_chat_message(
                             masked_inbox, vault = prepare_masked_payload(inbox_xml, policies, vault=vault)
                             masked_current = f"{masked_current}\n\n{masked_inbox}"
 
+                        # Cross-segment sweep so any ORG/PERSON/TERM registered in a later segment
+                        # is also masked everywhere inside earlier segments and history.
+                        masked_current = sweep_vault_literals(masked_current, vault)
+                        masked_messages = [
+                            {"role": hm["role"], "content": sweep_vault_literals(hm["content"], vault)}
+                            for hm in masked_messages
+                        ]
+
                         # Final fail-closed check across the entire outbound payload
                         assert_no_raw_leaks(masked_current, vault)
 
@@ -474,27 +486,51 @@ async def send_chat_message(
                             {"role": "user", "content": masked_current},
                         ]
                     except LeakDetectedError as leak_exc:
-                        log_audit_event(
-                            action="LEAK_ABORT_FALLBACK",
-                            user_id=user["id"],
-                            username=user["username"],
-                            route_path="LOCAL_LAN",
-                            pii_counts=vault.summary_counts(),
-                            scaling_applied=vault.scaling_applied,
-                            payload_tokens=decision.estimated_tokens,
-                            status="blocked",
-                            detail_safe=str(leak_exc),
-                        )
-                        route_path = "LOCAL_LAN"
-                        detail_safe = "leak_abort_fallback_local"
-                        await emit(
-                            "meta",
-                            {
-                                "route_path": "LOCAL_LAN",
-                                "reason": "leak_abort_fallback_local",
-                                "leak_abort": True,
-                            },
-                        )
+                        if explicit_cloud:
+                            log_audit_event(
+                                action="LEAK_ABORT_BLOCKED",
+                                user_id=user["id"],
+                                username=user["username"],
+                                route_path="BLOCKED",
+                                pii_counts=vault.summary_counts(),
+                                scaling_applied=vault.scaling_applied,
+                                payload_tokens=decision.estimated_tokens,
+                                status="blocked",
+                                detail_safe=str(leak_exc),
+                            )
+                            route_path = "BLOCKED"
+                            status_str = "blocked"
+                            detail_safe = f"leak_abort_cloud_blocked: {leak_exc}"
+                            err_text = (
+                                f"Cloud API aborted by Fail-Closed Privacy Gate ({leak_exc}). "
+                                "Switch to Local or review Admin → Privacy & Proxy."
+                            )
+                            output_chunks.append(err_text)
+                            await emit("meta", {"route_path": "BLOCKED", "reason": "leak_abort_cloud_blocked", "leak_abort": True})
+                            await emit("delta", {"text": err_text})
+                            await emit("error", {"message": err_text})
+                        else:
+                            log_audit_event(
+                                action="LEAK_ABORT_FALLBACK",
+                                user_id=user["id"],
+                                username=user["username"],
+                                route_path="LOCAL_LAN",
+                                pii_counts=vault.summary_counts(),
+                                scaling_applied=vault.scaling_applied,
+                                payload_tokens=decision.estimated_tokens,
+                                status="blocked",
+                                detail_safe=str(leak_exc),
+                            )
+                            route_path = "LOCAL_LAN"
+                            detail_safe = "leak_abort_fallback_local"
+                            await emit(
+                                "meta",
+                                {
+                                    "route_path": "LOCAL_LAN",
+                                    "reason": "leak_abort_fallback_local",
+                                    "leak_abort": True,
+                                },
+                            )
                     else:
                         provider_name = provider["name"]
                         used_model = provider["model_name"]
@@ -749,9 +785,12 @@ async def send_chat_message(
                 raise
             except Exception as exc:
                 status_str = "error"
-                detail_safe = str(exc)[:260]
-                err_text = f"Inference error: {detail_safe}"
-                visible_chunk = f"\n\n{err_text}" if output_chunks else err_text
+                raw_err = str(exc)[:260]
+                if route_path in ("MASKED_CLOUD_PROXY", "DIRECT_CLOUD"):
+                    detail_safe = f"Cloud API failed: {raw_err} — switch to Local or fix Provider settings in Admin → Cloud Providers."
+                else:
+                    detail_safe = f"Inference error: {raw_err}"
+                visible_chunk = f"\n\n{detail_safe}" if output_chunks else detail_safe
                 output_chunks.append(visible_chunk)
                 await emit("delta", {"text": visible_chunk})
                 await emit("error", {"message": detail_safe})

@@ -178,6 +178,7 @@ async def _stream_openai(
         "model": model_name,
         "messages": messages,
         "temperature": temperature,
+        "max_tokens": 8192,
         "stream": True,
     }
     if _is_gemini_host(base_url) and _is_gemini_3_or_4(model_name):
@@ -258,7 +259,7 @@ async def _stream_anthropic(
     }
     payload: dict[str, Any] = {
         "model": model_name,
-        "max_tokens": 4096,
+        "max_tokens": 8192,
         "temperature": temperature,
         "messages": chat_msgs,
         "stream": True,
@@ -323,7 +324,7 @@ async def _stream_gemini(
 
     payload: dict[str, Any] = {
         "contents": contents,
-        "generationConfig": {"temperature": temperature},
+        "generationConfig": {"temperature": temperature, "maxOutputTokens": 8192},
     }
     if system_parts:
         payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}

@@ -388,7 +388,32 @@ def redact_pii(
                 return pat.sub(lambda m: vault.register("TERM", m.group(0)), seg)
             out = _replace_outside_tags(out, _sub_kw)
 
+    out = sweep_vault_literals(out, vault)
     return out, vault
+
+
+def sweep_vault_literals(text: str, vault: RedactionVault) -> str:
+    """Replace any remaining unmasked occurrences of vaulted literals (longest first) outside [TAG] spans."""
+    if not text or not vault.token_to_raw:
+        return text
+    items = [
+        (token, raw, vault.token_categories.get(token, "SECRET"))
+        for token, raw in vault.token_to_raw.items()
+        if raw and len(raw.strip()) >= 3
+    ]
+    # Longest raw literals first so full company names replace cleanly before shorter substrings
+    items.sort(key=lambda t: len(t[1]), reverse=True)
+    out = text
+    for token, raw, cat in items:
+        if cat in ("TERM", "ORG", "PERSON"):
+            pat = _build_arabic_normalized_regex(raw)
+            out = _replace_outside_tags(out, lambda seg, p=pat, tk=token: p.sub(tk, seg))
+        elif cat == "EMAIL":
+            pat = re.compile(re.escape(raw), re.IGNORECASE)
+            out = _replace_outside_tags(out, lambda seg, p=pat, tk=token: p.sub(tk, seg))
+        else:
+            out = _replace_outside_tags(out, lambda seg, r=raw, tk=token: seg.replace(r, tk))
+    return out
 
 
 def assert_no_raw_leaks(masked_text: str, vault: RedactionVault) -> None:

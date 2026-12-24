@@ -659,3 +659,124 @@ Riyadh_Hub 2026 3,000,000 2,195,000 805,000 850
         must_scale=[4000000, 3000000, 2000000, 1000000, 1750000, 28000, 40000, 22000, 30500, 3650000, 4197500],
         must_keep=["1200", "850", "600", "350", "15%"],
     )
+
+
+def test_explicit_cloud_mode_never_falls_back_to_local_on_cloud_error():
+    test_db = Path(os.environ["SIYAJ_DB_PATH"])
+    for p in (test_db, Path(str(test_db) + "-wal"), Path(str(test_db) + "-shm")):
+        p.unlink(missing_ok=True)
+    init_db(test_db)
+
+    async def _failing_cloud(*args, **kwargs):
+        raise RuntimeError("Cloud provider error (500): upstream overloaded")
+        yield  # pragma: no cover
+
+    async def _should_not_run_local(*args, **kwargs):
+        raise AssertionError("LOCAL_LAN must NEVER be called when routing_mode='cloud' fails!")
+        yield  # pragma: no cover
+
+    with TestClient(app) as client:
+        tok = client.post(
+            "/api/v1/auth/setup",
+            json={"username": "admin_no_fb", "display_name": "Admin", "password": "StrongPassword123!"},
+        ).json()["access_token"]
+        hdr = {"Authorization": f"Bearer {tok}"}
+        client.post(
+            "/api/v1/admin/providers",
+            headers=hdr,
+            json={
+                "name": "broken-cloud",
+                "provider_type": "openai_compatible",
+                "base_url": "https://api.example.com/v1",
+                "model_name": "broken-model",
+                "api_key": "sk-test-123456",
+                "is_default": True,
+                "is_enabled": True,
+            },
+        )
+        conv_id = client.post("/api/v1/chat/conversations", headers=hdr, json={"title": "Cloud Test"}).json()["id"]
+        with patch("gateway.app.routers.chat.stream_cloud_completion", _failing_cloud), patch(
+            "gateway.app.routers.chat.stream_worker_completion", _should_not_run_local
+        ):
+            resp = client.post(
+                "/api/v1/chat/send",
+                headers=hdr,
+                json={"conversation_id": conv_id, "content": "مرحبا", "routing_mode": "cloud"},
+            )
+        evs = _parse_sse(resp.text)
+        err_evs = [d for n, d in evs if n == "error"]
+        done_evs = [d for n, d in evs if n == "done"]
+        assert err_evs and "Cloud API failed" in err_evs[0]["message"]
+        assert done_evs and done_evs[-1]["status"] == "error"
+        assert done_evs[-1]["route_path"] != "LOCAL_LAN"
+
+
+def test_explicit_cloud_mode_never_falls_back_to_local_on_leak_abort():
+    from gateway.app.services.pii_engine import LeakDetectedError
+
+    test_db = Path(os.environ["SIYAJ_DB_PATH"])
+    for p in (test_db, Path(str(test_db) + "-wal"), Path(str(test_db) + "-shm")):
+        p.unlink(missing_ok=True)
+    init_db(test_db)
+
+    async def _should_not_run_local(*args, **kwargs):
+        raise AssertionError("LOCAL_LAN must NEVER run silently when routing_mode='cloud' triggers leak gate!")
+        yield  # pragma: no cover
+
+    with TestClient(app) as client:
+        tok = client.post(
+            "/api/v1/auth/setup",
+            json={"username": "admin_leak_blk", "display_name": "Admin", "password": "StrongPassword123!"},
+        ).json()["access_token"]
+        hdr = {"Authorization": f"Bearer {tok}"}
+        client.post(
+            "/api/v1/admin/providers",
+            headers=hdr,
+            json={
+                "name": "ok-cloud",
+                "provider_type": "openai_compatible",
+                "base_url": "https://api.example.com/v1",
+                "model_name": "gpt-test",
+                "api_key": "sk-test-123456",
+                "is_default": True,
+                "is_enabled": True,
+            },
+        )
+        conv_id = client.post("/api/v1/chat/conversations", headers=hdr, json={"title": "Leak Test"}).json()["id"]
+        with patch(
+            "gateway.app.routers.chat.assert_no_raw_leaks",
+            side_effect=LeakDetectedError(["ORG"]),
+        ), patch("gateway.app.routers.chat.stream_worker_completion", _should_not_run_local):
+            resp = client.post(
+                "/api/v1/chat/send",
+                headers=hdr,
+                json={
+                    "conversation_id": conv_id,
+                    "content": "شركة المرسى للخدمات اللوجستية مبلغ 4,000,000 SAR",
+                    "routing_mode": "cloud",
+                },
+            )
+        evs = _parse_sse(resp.text)
+        err_evs = [d for n, d in evs if n == "error"]
+        done_evs = [d for n, d in evs if n == "done"]
+        assert err_evs and "Privacy Gate" in err_evs[0]["message"]
+        assert done_evs and done_evs[-1]["route_path"] == "BLOCKED"
+        assert done_evs[-1]["status"] == "blocked"
+
+
+def test_cross_segment_org_vault_sweep_prevents_false_leak_abort():
+    from gateway.app.services.pii_engine import RedactionVault, assert_no_raw_leaks, sweep_vault_literals
+
+    vault = RedactionVault()
+    # Simulate ORG registered in a later segment (e.g. scaled_calc_xml / rag_xml)
+    seg1 = "تقرير شركة المرسى العام لعام 2026"
+    seg2_tok = vault.register("ORG", "شركة المرسى")
+    combined = f"{seg1}\n\n{seg2_tok}"
+    swept = sweep_vault_literals(combined, vault)
+    assert "شركة المرسى" not in swept
+    assert_no_raw_leaks(swept, vault)
+
+    # Confirm Cloud client uses generous max_tokens >= 8192 so Section 5 is never truncated
+    cc_src = Path("gateway/app/services/cloud_client.py").read_text(encoding="utf-8")
+    assert '"max_tokens": 8192' in cc_src
+    assert '"maxOutputTokens": 8192' in cc_src
