@@ -33,8 +33,10 @@ def evaluate_model_for_hardware(model: dict[str, Any], hw: dict[str, Any]) -> di
     arabic_score = int(model.get("arabic_score") or 7)
     quality_tier = str(model.get("quality_tier") or "balanced")
 
-    # Runtime KV cache + compute buffer overhead (~1.18x for model weights, +1350 MB for Vision mmproj)
-    required_mb = model_mb * 1.18 + (1350.0 if is_vision else 0.0)
+    # Runtime KV cache + compute buffer overhead:
+    # MoE models have much smaller active KV/compute overhead (~1.10x), dense models ~1.14x (+1350 MB for Vision mmproj)
+    overhead_factor = 1.10 if is_moe else 1.14
+    required_mb = model_mb * overhead_factor + (1350.0 if is_vision else 0.0)
 
     if backend != "cpu" and usable_vram_mb >= required_mb:
         memory_fit = "VRAM_FIT"
@@ -45,22 +47,32 @@ def evaluate_model_for_hardware(model: dict[str, Any], hw: dict[str, Any]) -> di
     else:
         memory_fit = "TOO_LARGE"
 
+    # Estimate safe layer offload ratio (-ngl) for hybrid or full VRAM fits
+    if memory_fit == "VRAM_FIT":
+        est_ngl_ratio = 1.0
+    elif memory_fit == "HYBRID_FIT":
+        est_ngl_ratio = round(max(0.15, min(0.95, usable_vram_mb / max(1.0, required_mb))), 2)
+    else:
+        est_ngl_ratio = 0.0
+
     # Realistic estimated speed bands (tok/s estimates, clearly labelled as estimates)
     speed_mult = 1.15 if backend == "cuda" else (1.0 if backend == "vulkan" else 0.25)
     eff_b = active_b if is_moe else total_b
     if memory_fit == "VRAM_FIT":
         if eff_b <= 3.5:
-            low, high = int(85 * speed_mult), int(130 * speed_mult)
+            low, high = int(80 * speed_mult), int(125 * speed_mult)
         elif eff_b <= 9.0:
             low, high = int(50 * speed_mult), int(80 * speed_mult)
         elif eff_b <= 15.0:
             low, high = int(32 * speed_mult), int(48 * speed_mult)
+        elif eff_b <= 28.0:
+            low, high = int(18 * speed_mult), int(30 * speed_mult)
         else:
-            low, high = int(16 * speed_mult), int(26 * speed_mult)
+            low, high = int(14 * speed_mult), int(24 * speed_mult)
         est_speed_band = f"~{low}–{high} tok/s"
     elif memory_fit == "HYBRID_FIT":
         vram_ratio = min(0.95, usable_vram_mb / max(1.0, required_mb))
-        low = max(4, int((6 + 18 * vram_ratio) * (1.2 if is_moe else 0.7)))
+        low = max(5, int((6 + 18 * vram_ratio) * (1.2 if is_moe else 0.72)))
         high = max(low + 3, int(low * 1.45))
         est_speed_band = f"~{low}–{high} tok/s"
     elif memory_fit == "CPU_ONLY":
@@ -96,8 +108,8 @@ def evaluate_model_for_hardware(model: dict[str, Any], hw: dict[str, Any]) -> di
         fit_status = "unsupported"
         tag_en = "Exceeds Hardware Memory"
         tag_ar = "يتجاوز ذاكرة الجهاز"
-        reason_en = f"Needs ~{size_gb + 1.5:.1f} GB combined, exceeding safe capacity ({vram_gb}GB VRAM + {ram_gb}GB RAM)."
-        reason_ar = f"يحتاج تقريباً {size_gb + 1.5:.1f}GB وهذا يتجاوز سعة الجهاز الآمنة ({vram_gb}GB VRAM + {ram_gb}GB RAM)."
+        reason_en = f"Needs ~{required_mb / 1024.0:.1f} GB combined, exceeding safe capacity ({vram_gb}GB VRAM + {ram_gb}GB RAM)."
+        reason_ar = f"يحتاج تقريباً {required_mb / 1024.0:.1f}GB وهذا يتجاوز سعة الجهاز الآمنة ({vram_gb}GB VRAM + {ram_gb}GB RAM)."
     elif memory_fit == "VRAM_FIT":
         if is_vision:
             fit_status = "optimal"
@@ -105,6 +117,18 @@ def evaluate_model_for_hardware(model: dict[str, Any], hw: dict[str, Any]) -> di
             tag_ar = "الأفضل لقراءة الصور والفواتير"
             reason_en = f"~{size_gb}GB + mmproj fits inside {vram_gb}GB VRAM for local multimodal invoice analysis."
             reason_ar = f"حجمه ~{size_gb}GB مع mmproj ويركب داخل {vram_gb}GB VRAM لتحليل الفواتير محلياً."
+        elif is_moe:
+            fit_status = "optimal"
+            tag_en = "Ultra-Fast Smart MoE"
+            tag_ar = "MoE سريع جداً وذكي"
+            reason_en = f"~{size_gb}GB MoE ({active_b:g}B active) fits inside {vram_gb}GB VRAM — high intelligence at MoE speed."
+            reason_ar = f"نموذج MoE بحجم ~{size_gb}GB ({active_b:g}B نشطة فقط) يركب داخل {vram_gb}GB VRAM — ذكاء عالٍ وسرعة فائقة."
+        elif total_b >= 24 and total_b <= 29:
+            fit_status = "optimal" if vram_gb >= 18 else "good"
+            tag_en = f"Peak Intelligence in {int(round(vram_gb))}GB VRAM"
+            tag_ar = f"أقوى ذكاء داخل {int(round(vram_gb))}GB VRAM"
+            reason_en = f"~{size_gb}GB fits fully inside {vram_gb}GB VRAM — maximum reasoning quality without RAM offload."
+            reason_ar = f"حجمه ~{size_gb}GB ويركب بالكامل داخل {vram_gb}GB VRAM — أقوى ذكاء واستدلال بدون تباطؤ الرام."
         elif total_b >= 12 and total_b <= 16:
             fit_status = "optimal"
             tag_en = "High Quality & Fast in VRAM"
@@ -130,11 +154,18 @@ def evaluate_model_for_hardware(model: dict[str, Any], hw: dict[str, Any]) -> di
             reason_en = f"~{size_gb}GB fits in VRAM with tighter margin; top reasoning quality at moderate speed."
             reason_ar = f"حجمه ~{size_gb}GB ويركب داخل VRAM بهامش ضيق؛ جودة استدلال عالية بسرعة متوسطة."
     elif memory_fit == "HYBRID_FIT":
-        fit_status = "tight"
-        tag_en = "Requires Hybrid VRAM + RAM"
-        tag_ar = "يتطلب تقسيم VRAM + RAM"
-        reason_en = f"~{size_gb}GB exceeds {vram_gb}GB VRAM and splits across {ram_gb}GB RAM — higher quality, noticeably slower."
-        reason_ar = f"حجمه ~{size_gb}GB ويتجاوز {vram_gb}GB VRAM فيُقسّم مع الرام {ram_gb}GB — جودة أعلى لكن أبطأ."
+        offload_pct = int(est_ngl_ratio * 100)
+        fit_status = "good" if offload_pct >= 80 else "tight"
+        tag_en = "Higher Quality, Slower — Hybrid VRAM+RAM"
+        tag_ar = "جودة أعلى لكن أبطأ — تقسيم VRAM+RAM"
+        reason_en = (
+            f"~{size_gb}GB splits ~{offload_pct}% in {vram_gb}GB VRAM and the rest in {ram_gb}GB RAM — "
+            f"high quality at moderate speed ({est_speed_band})."
+        )
+        reason_ar = (
+            f"حجمه ~{size_gb}GB يُوزّع ~{offload_pct}% في {vram_gb}GB VRAM والباقي في {ram_gb}GB RAM — "
+            f"جودة أعلى بسرعة أبطأ ({est_speed_band})."
+        )
     else:
         fit_status = "tight" if model_mb <= 5500 else "unsupported"
         tag_en = "CPU-Only (Slow)"
@@ -143,16 +174,19 @@ def evaluate_model_for_hardware(model: dict[str, Any], hw: dict[str, Any]) -> di
         reason_ar = f"لا يوجد كرت شاشة منفصل؛ سيعمل على المعالج والرام ({est_speed_band})."
 
     # Rank score used to sort Recommended tab deterministically
-    fit_bonus = {"optimal": 40, "good": 28, "tight": 10, "unsupported": -100}[fit_status]
-    quality_bonus = {"basic": 5, "balanced": 18, "high": 28, "reasoning": 32}.get(quality_tier, 15)
+    fit_bonus = {"optimal": 40, "good": 30, "tight": 12, "unsupported": -100}[fit_status]
+    quality_bonus = {"basic": 5, "balanced": 18, "high": 28, "reasoning": 34}.get(quality_tier, 15)
     overall_score = fit_bonus + quality_bonus + (arabic_score * 2.5) + (load_balance_score * 1.2)
     if is_moe and memory_fit in ("VRAM_FIT", "HYBRID_FIT"):
+        overall_score += 5
+    if total_b >= 24 and memory_fit == "VRAM_FIT":
         overall_score += 4
 
     return {
         "memory_fit": memory_fit,
         "fit_status": fit_status,
         "required_gb": round(required_mb / 1024.0, 1),
+        "recommended_ngl_ratio": est_ngl_ratio,
         "est_speed_band": est_speed_band,
         "quality_tier": quality_tier,
         "arabic_score": arabic_score,

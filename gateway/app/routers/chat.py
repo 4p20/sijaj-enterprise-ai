@@ -31,6 +31,7 @@ from gateway.app.services.domain_tools import (
     format_verified_calculations_xml,
 )
 from gateway.app.services.linear_scaler import generate_scaling_factor
+from gateway.app.services.local_runtime import SELF_NODE_ID, local_runtime
 from gateway.app.services.pii_engine import (
     LeakDetectedError,
     RedactionVault,
@@ -43,6 +44,7 @@ from gateway.app.services.privacy_router import (
     inspect_sensitivity,
     prepare_masked_payload,
 )
+from gateway.app.services import email_agent
 from gateway.app.services.prompts import build_enterprise_system_prompt
 from gateway.app.services.rag_engine import format_knowledge_context, hybrid_search
 from gateway.app.services.scheduler import scheduler, stream_worker_completion
@@ -153,6 +155,7 @@ def list_messages(conv_id: str, user: dict[str, Any] = Depends(get_current_user)
             "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC", (conv_id,)
         ).fetchall()
 
+    drafts_by_msg = email_agent.get_drafts_for_conversation(user["id"], conv_id)
     out = []
     for row in rows:
         item = dict(row)
@@ -171,6 +174,7 @@ def list_messages(conv_id: str, user: dict[str, Any] = Depends(get_current_user)
             item["verified_tools"] = list(parsed_att.get("verified_tools") or [])
             item["rag_sources"] = list(parsed_att.get("rag_sources") or [])
             item["ocr_confidence"] = parsed_att.get("ocr_confidence")
+            item["email_drafts"] = drafts_by_msg.get(item["id"], [])
         else:
             item["attachments"] = parsed_att if isinstance(parsed_att, list) else []
         try:
@@ -307,11 +311,22 @@ async def send_chat_message(
     rag_sources = list(dict.fromkeys([c["title"] for c in rag_chunks]))
     rag_xml = format_knowledge_context(rag_chunks)
 
+    # Per-user private email agent context (strictly scoped to current user['id'])
+    user_email_cfg = await asyncio.to_thread(email_agent.get_user_email_config, user["id"])
+    connected_email_addr = (
+        user_email_cfg["email_address"] if (user_email_cfg and user_email_cfg.get("is_active")) else None
+    )
+    inbox_xml = ""
+    if connected_email_addr and email_agent.detect_inbox_intent(payload.content):
+        inbox_xml = await asyncio.to_thread(email_agent.search_user_inbox, user["id"], payload.content, 8)
+
+    routing_input = f"{full_user_input}\n\n{inbox_xml}" if inbox_xml else full_user_input
+
     provider = _get_default_cloud_provider(payload.provider_id)
     online_nodes = scheduler.count_online_nodes()
     decision = await asyncio.to_thread(
         lambda: decide_route(
-            full_user_input,
+            routing_input,
             policies,
             routing_mode=payload.routing_mode,
             force_local=payload.force_local,
@@ -379,6 +394,8 @@ async def send_chat_message(
             vault = RedactionVault()
             status_str = "ok"
             detail_safe = decision.reason
+            hw_tps_override = 0.0
+            hw_comp_override = 0
 
             try:
                 await emit(
@@ -432,6 +449,9 @@ async def send_chat_message(
                         if rag_xml:
                             masked_rag, vault = prepare_masked_payload(rag_xml, policies, vault=vault)
                             masked_current = f"{masked_current}\n\n{masked_rag}"
+                        if inbox_xml:
+                            masked_inbox, vault = prepare_masked_payload(inbox_xml, policies, vault=vault)
+                            masked_current = f"{masked_current}\n\n{masked_inbox}"
 
                         # Final fail-closed check across the entire outbound payload
                         assert_no_raw_leaks(masked_current, vault)
@@ -445,6 +465,8 @@ async def send_chat_message(
                             has_verified_math=bool(verified_tools),
                             has_rag=bool(rag_chunks),
                             low_ocr_warning=low_ocr_warning,
+                            connected_email=connected_email_addr,
+                            has_inbox_context=bool(inbox_xml),
                         )
                         cloud_payload = [
                             {"role": "system", "content": sys_prompt},
@@ -550,12 +572,16 @@ async def send_chat_message(
                         direct_input = f"{direct_input}\n\n{verified_xml_local}"
                     if rag_xml:
                         direct_input = f"{direct_input}\n\n{rag_xml}"
+                    if inbox_xml:
+                        direct_input = f"{direct_input}\n\n{inbox_xml}"
                     sys_prompt = build_enterprise_system_prompt(
                         domain_mode=payload.domain_mode,
                         route_path="DIRECT_CLOUD",
                         has_verified_math=bool(verified_tools),
                         has_rag=bool(rag_chunks),
                         low_ocr_warning=low_ocr_warning,
+                        connected_email=connected_email_addr,
+                        has_inbox_context=bool(inbox_xml),
                     )
                     cloud_payload = [
                         {"role": "system", "content": sys_prompt},
@@ -584,12 +610,16 @@ async def send_chat_message(
                         local_input = f"{local_input}\n\n{verified_xml_local}"
                     if rag_xml:
                         local_input = f"{local_input}\n\n{rag_xml}"
+                    if inbox_xml:
+                        local_input = f"{local_input}\n\n{inbox_xml}"
                     sys_prompt = build_enterprise_system_prompt(
                         domain_mode=payload.domain_mode,
                         route_path="LOCAL_LAN",
                         has_verified_math=bool(verified_tools),
                         has_rag=bool(rag_chunks),
                         low_ocr_warning=low_ocr_warning,
+                        connected_email=connected_email_addr,
+                        has_inbox_context=bool(inbox_xml),
                     )
                     local_messages = [
                         {"role": "system", "content": sys_prompt},
@@ -656,10 +686,21 @@ async def send_chat_message(
                                 await emit("delta", {"text": chunk})
                             elapsed_node = max(0.05, time.perf_counter() - node_start)
                             comp_toks = estimate_tokens("".join(output_chunks))
+                            node_tps = comp_toks / elapsed_node if comp_toks > 0 else None
+                            if used_node_id == SELF_NODE_ID:
+                                hw_m = local_runtime.last_request_metrics or {}
+                                hw_tps = float(hw_m.get("tps") or 0.0)
+                                hw_comp = int(hw_m.get("completion_tokens") or 0)
+                                if hw_tps > 0:
+                                    hw_tps_override = hw_tps
+                                    node_tps = hw_tps
+                                if hw_comp > 0:
+                                    hw_comp_override = hw_comp
+                                    comp_toks = hw_comp
                             scheduler.release_node(
                                 used_node_id,
                                 latency_ms=int(elapsed_node * 1000),
-                                tokens_per_sec=comp_toks / elapsed_node if comp_toks > 0 else None,
+                                tokens_per_sec=node_tps,
                                 loaded_model=used_model,
                             )
                             released = True
@@ -724,15 +765,36 @@ async def send_chat_message(
                     else int(total_elapsed * 1000)
                 )
                 final_text = "".join(output_chunks)
+                asst_msg_id = str(uuid.uuid4())
+                created_drafts: list[dict[str, Any]] = []
+                if final_text and "<SIYAJ_EMAIL_DRAFT>" in final_text:
+                    clean_text, parsed_drafts = email_agent.parse_and_strip_email_drafts(final_text)
+                    final_text = clean_text
+                    for pd in parsed_drafts:
+                        try:
+                            saved_draft = email_agent.create_email_draft(
+                                user["id"],
+                                to_addresses=pd["to_addresses"],
+                                cc_addresses=pd["cc_addresses"],
+                                subject=pd["subject"],
+                                body_text=pd["body_text"],
+                                conversation_id=payload.conversation_id,
+                                message_id=asst_msg_id,
+                                in_reply_to_message_id=pd.get("in_reply_to_message_id"),
+                            )
+                            created_drafts.append(saved_draft)
+                            await emit("email_draft_created", {"message_id": asst_msg_id, "draft": saved_draft})
+                        except Exception:
+                            pass
+
                 if status_str == "error":
                     comp_tokens = 0
                     tps = 0.0
                 else:
-                    comp_tokens = estimate_tokens(final_text) if final_text else 0
+                    comp_tokens = hw_comp_override if hw_comp_override > 0 else (estimate_tokens(final_text) if final_text else 0)
                     gen_window = max(0.05, time.perf_counter() - (first_token_time or start_time))
-                    tps = round(comp_tokens / gen_window, 2) if comp_tokens > 0 else 0.0
+                    tps = round(hw_tps_override, 2) if hw_tps_override > 0 else (round(comp_tokens / gen_window, 2) if comp_tokens > 0 else 0.0)
 
-                asst_msg_id = str(uuid.uuid4())
                 receipt_meta = {
                     "extracted_chars": extracted_chars_total,
                     "extracted_tokens": extracted_tokens_total,
@@ -796,6 +858,8 @@ async def send_chat_message(
                     {
                         "message_id": asst_msg_id,
                         "status": status_str,
+                        "clean_content": final_text if created_drafts else None,
+                        "email_drafts": created_drafts,
                         "route_path": route_path,
                         "node_id": used_node_id,
                         "node_name": used_node_name,

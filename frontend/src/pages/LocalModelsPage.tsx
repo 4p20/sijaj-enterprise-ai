@@ -32,6 +32,13 @@ interface LocalStatusPayload {
   llama_running: boolean;
   loaded_model: string;
   last_tps: number;
+  acceleration?: {
+    enabled: boolean;
+    spec_type: string;
+    draft_model: string;
+    kv_cache: string;
+    last_spec_acceptance?: number;
+  };
   binary_download: { status: string; asset: string; percent: number; error: string };
   ollama_running: boolean;
   ollama_models: Array<{ name: string; slug: string; size_bytes: number }>;
@@ -221,19 +228,27 @@ export const LocalModelsPage: React.FC = () => {
                 </span>
               </div>
               {status?.llama_binary_ready ? (
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-mono text-txtsecondary truncate">
-                    {status.llama_running ? `Loaded: ${status.loaded_model}` : "Standby (Auto-loads on chat)"}
-                  </span>
-                  {status.llama_running && (
-                    <button
-                      type="button"
-                      onClick={() => void handleUnload()}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-subtle text-[11px] text-txtsecondary hover:text-[#EF4444]"
-                    >
-                      <PowerOff size={11} strokeWidth={1.5} />
-                      <span>{t("unloadModel")}</span>
-                    </button>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="font-mono text-txtsecondary truncate">
+                      {status.llama_running ? `Loaded: ${status.loaded_model}` : "Standby (Auto-loads on chat)"}
+                    </span>
+                    {status.llama_running && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUnload()}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-subtle text-[11px] text-txtsecondary hover:text-[#EF4444] shrink-0"
+                      >
+                        <PowerOff size={11} strokeWidth={1.5} />
+                        <span>{t("unloadModel")}</span>
+                      </button>
+                    )}
+                  </div>
+                  {status.llama_running && status.acceleration?.enabled && (
+                    <div className="inline-flex items-center gap-1.5 text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded border border-[#10B981]/30 bg-[rgba(16,185,129,0.10)] text-[#10B981]">
+                      <span>TURBO · {status.acceleration.spec_type}</span>
+                      {status.last_tps > 0 && <span>· {status.last_tps.toFixed(1)} tok/s</span>}
+                    </div>
                   )}
                 </div>
               ) : (

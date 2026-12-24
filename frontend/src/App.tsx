@@ -8,6 +8,7 @@ import { LoginPage } from "./pages/LoginPage";
 import { EmployeeChat } from "./pages/EmployeeChat";
 import { LocalModelsPage } from "./pages/LocalModelsPage";
 import { ConnectDevicesPage } from "./pages/ConnectDevicesPage";
+import { EmailHubPage } from "./pages/EmailHubPage";
 import { AdminLayout } from "./components/layout/AdminLayout";
 import { SiyajLogo } from "./components/ui/SiyajLogo";
 
@@ -39,6 +40,8 @@ const AppShell: React.FC = () => {
         <LocalModelsPage />
       ) : mode === "connect" ? (
         <ConnectDevicesPage />
+      ) : mode === "email" ? (
+        <EmailHubPage />
       ) : (
         <EmployeeChat />
       )}

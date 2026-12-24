@@ -10,7 +10,7 @@ import {
 import { Lang, TranslationKey, translations } from "../lib/i18n";
 
 export type AdminSection = "overview" | "fleet" | "models" | "knowledge" | "privacy" | "providers" | "audit";
-export type AppMode = "chat" | "models" | "connect" | "admin";
+export type AppMode = "chat" | "models" | "connect" | "email" | "admin";
 
 export interface ToastItem {
   id: string;
@@ -29,6 +29,11 @@ interface AppContextValue {
   telemetry: TelemetrySnapshot | null;
   selectedModel: string;
   selectedNodeId: string;
+  unreadEmailReplies: number;
+  emailConfigured: boolean;
+  pendingChatPrompt: string;
+  setPendingChatPrompt: (p: string) => void;
+  refreshEmailSummary: () => Promise<void>;
   setSelectedModel: (slug: string) => void;
   setSelectedNodeId: (nodeId: string) => void;
   toasts: ToastItem[];
@@ -61,7 +66,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>(() => localStorage.getItem("sijaj_model") || "");
   const [selectedNodeId, setSelectedNodeId] = useState<string>(() => localStorage.getItem("sijaj_node_id") || "");
+  const [unreadEmailReplies, setUnreadEmailReplies] = useState<number>(0);
+  const [emailConfigured, setEmailConfigured] = useState<boolean>(false);
+  const [pendingChatPrompt, setPendingChatPrompt] = useState<string>("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const refreshEmailSummary = useCallback(async () => {
+    if (!getStoredToken()) return;
+    try {
+      const cfg = await apiRequest<{ configured: boolean }>("/api/v1/user/email/config");
+      setEmailConfigured(Boolean(cfg.configured));
+      if (cfg.configured) {
+        const tr = await apiRequest<{ unread_replies: number }>("/api/v1/user/email/tracked");
+        setUnreadEmailReplies(Number(tr.unread_replies || 0));
+      } else {
+        setUnreadEmailReplies(0);
+      }
+    } catch {
+      // ignore if offline
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      void refreshEmailSummary();
+    } else {
+      setEmailConfigured(false);
+      setUnreadEmailReplies(0);
+    }
+  }, [user, refreshEmailSummary]);
 
   useEffect(() => {
     localStorage.setItem("sijaj_model", selectedModel);
@@ -194,6 +227,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       telemetry,
       selectedModel,
       selectedNodeId,
+      unreadEmailReplies,
+      emailConfigured,
+      pendingChatPrompt,
+      setPendingChatPrompt,
+      refreshEmailSummary,
       setSelectedModel,
       setSelectedNodeId,
       toasts,
@@ -221,6 +259,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       telemetry,
       selectedModel,
       selectedNodeId,
+      unreadEmailReplies,
+      emailConfigured,
+      pendingChatPrompt,
+      refreshEmailSummary,
       toasts,
       cmdOpen,
       toggleLang,

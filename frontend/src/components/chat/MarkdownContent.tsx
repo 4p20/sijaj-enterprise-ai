@@ -41,10 +41,38 @@ const CodeBlock: React.FC<{ className?: string; children?: React.ReactNode }> = 
 
 export const MarkdownContent: React.FC<{ content: string }> = ({ content }) => {
   return (
-    <div className="sijaj-prose text-sm leading-relaxed text-txtprimary break-words">
+    <div dir="auto" className="sijaj-prose text-sm leading-relaxed text-txtprimary break-words">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          p({ children, ...props }) {
+            return (
+              <p dir="auto" {...props}>
+                {children}
+              </p>
+            );
+          },
+          li({ children, ...props }) {
+            return (
+              <li dir="auto" {...props}>
+                {children}
+              </li>
+            );
+          },
+          th({ children, ...props }) {
+            return (
+              <th dir="auto" {...props}>
+                {children}
+              </th>
+            );
+          },
+          td({ children, ...props }) {
+            return (
+              <td dir="auto" {...props}>
+                {children}
+              </td>
+            );
+          },
           code({ className, children, ...props }) {
             const isBlock = Boolean(className) || String(children).includes("\n");
             if (!isBlock) {

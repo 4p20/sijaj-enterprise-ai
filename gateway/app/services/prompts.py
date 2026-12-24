@@ -31,6 +31,8 @@ def build_enterprise_system_prompt(
     has_verified_math: bool = False,
     has_rag: bool = False,
     low_ocr_warning: bool = False,
+    connected_email: str | None = None,
+    has_inbox_context: bool = False,
 ) -> str:
     parts: list[str] = [DOMAIN_INSTRUCTIONS.get(domain_mode, DOMAIN_INSTRUCTIONS["general"])]
 
@@ -45,9 +47,10 @@ def build_enterprise_system_prompt(
 
     if has_verified_math:
         parts.append(
-            "VERIFIED PYTHON CALCULATIONS:\n"
-            "- Exact Decimal totals are provided inside <VERIFIED_CALCULATIONS>...</VERIFIED_CALCULATIONS>.\n"
-            "- You MUST treat those numbers as ground truth and present them faithfully in your tables and summary."
+            "VERIFIED PYTHON CALCULATIONS (GROUND TRUTH — COPY VERBATIM):\n"
+            "- Exact Decimal calculations are provided inside <VERIFIED_CALCULATIONS>...</VERIFIED_CALCULATIONS>.\n"
+            "- Copy those exact verified numbers verbatim into your tables and summary.\n"
+            "- NEVER recompute, subtract VAT instead of adding, round differently, or alter any verified figure."
         )
 
     if has_rag:
@@ -62,6 +65,24 @@ def build_enterprise_system_prompt(
             "OCR CONFIDENCE WARNING:\n"
             "- One or more attached scanned images had low OCR confidence (<75%). Explicitly warn the user to "
             "double-check uncertain digits/totals instead of presenting guesses as final."
+        )
+
+    if connected_email:
+        parts.append(
+            f"EMAIL AGENT PROTOCOL (CONNECTED ACCOUNT: {connected_email}):\n"
+            "- You can draft emails and replies for the user, but you MUST NEVER claim an email was already sent.\n"
+            "- Whenever the user asks to write, send, automate, follow up on, or reply to an email, include a concise explanation "
+            "followed by ONE structured draft block:\n"
+            "<SIYAJ_EMAIL_DRAFT>\n"
+            '{"to": ["recipient@example.com"], "cc": [], "subject": "...", "body": "...", "in_reply_to": null}\n'
+            "</SIYAJ_EMAIL_DRAFT>\n"
+            "- Use valid JSON with exact email addresses from the user's request or inbox context. The user will review and click Approve & Send."
+        )
+    if has_inbox_context:
+        parts.append(
+            "USER INBOX CONTEXT:\n"
+            "- Recent emails and tracked thread replies from the user's private mailbox are provided inside "
+            "<USER_INBOX_CONTEXT>...</USER_INBOX_CONTEXT>. Answer questions about replies, senders, and subjects accurately from it."
         )
 
     if route_path == "MASKED_CLOUD_PROXY":

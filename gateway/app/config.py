@@ -43,8 +43,10 @@ def _resolve_data_dir() -> Path:
 
 DATA_DIR: Path = _resolve_data_dir()
 MODELS_CACHE_DIR: Path = DATA_DIR / "models_cache"
+DRAFTS_CACHE_DIR: Path = MODELS_CACHE_DIR / "drafts"
 UPLOADS_TMP_DIR: Path = DATA_DIR / "uploads_tmp"
 MODELS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+DRAFTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_PATH: Path = Path(os.environ.get("SIYAJ_DB_PATH", str(DATA_DIR / "sijaj.db")))

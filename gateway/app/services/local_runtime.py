@@ -26,7 +26,14 @@ from gateway.app.security import hash_token
 if str(config.REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(config.REPO_ROOT))
 
-from worker.hardware import GpuInfo, calculate_offload_plan, collect_hardware_snapshot, detect_gpu  # noqa: E402
+from worker.hardware import (  # noqa: E402
+    GpuInfo,
+    build_acceleration_plan,
+    build_llama_cmd_variants,
+    calculate_offload_plan,
+    collect_hardware_snapshot,
+    detect_gpu,
+)
 
 SELF_NODE_ID = "local-self"
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
@@ -58,6 +65,16 @@ class LocalRuntimeManager:
         self.last_used_at: float = 0.0
         self.active_jobs: int = 0
         self.last_tps: float = 0.0
+        self._loaded_spec_enabled: bool | None = None
+        self.active_acceleration: dict[str, Any] = {
+            "enabled": False,
+            "spec_type": "",
+            "draft_model": "",
+            "kv_cache": "f16",
+            "backend": "",
+            "last_spec_acceptance": 0.0,
+        }
+        self.last_request_metrics: dict[str, Any] = {}
         self._gpu_cache: GpuInfo | None = None
         self._bg_task: asyncio.Task[None] | None = None
         self._stop_flag = False
@@ -583,6 +600,15 @@ class LocalRuntimeManager:
             self._proc = None
             self.loaded_model = ""
             self.loaded_model_path = ""
+            self._loaded_spec_enabled = None
+            self.active_acceleration = {
+                "enabled": False,
+                "spec_type": "",
+                "draft_model": "",
+                "kv_cache": "f16",
+                "backend": str(self.active_acceleration.get("backend") or ""),
+                "last_spec_acceptance": 0.0,
+            }
         try:
             proc.terminate()
             proc.wait(timeout=5)
@@ -608,8 +634,16 @@ class LocalRuntimeManager:
             )
 
         async with self._load_lock:
+            with db_session() as conn:
+                policies = load_all_policies(conn)
+            speculative_enabled = bool(policies.get("speculative_acceleration", True))
+
             with self._lock:
-                if self.is_llama_running() and self.loaded_model_path == str(model_path):
+                if (
+                    self.is_llama_running()
+                    and self.loaded_model_path == str(model_path)
+                    and (self._loaded_spec_enabled is None or self._loaded_spec_enabled == speculative_enabled)
+                ):
                     self.last_used_at = time.time()
                     return self.loaded_model
 
@@ -617,35 +651,22 @@ class LocalRuntimeManager:
             binary = await self.ensure_llama_binary_async()
 
             hw = await asyncio.to_thread(self.detect_hardware)
-            with db_session() as conn:
-                policies = load_all_policies(conn)
             ram_reserve = int(policies.get("ram_reserve_mb", 4096))
+            backend: Any = hw.get("backend", "cpu")
+            vram_total_mb = int(hw.get("vram_total_mb") or 0)
+            vram_free_mb = int(hw.get("vram_free_mb") or 0)
             model_size_mb = max(500, int(model_path.stat().st_size // (1024 * 1024)))
             plan = calculate_offload_plan(
-                vram_total_mb=int(hw.get("vram_total_mb") or 0),
-                vram_free_mb=int(hw.get("vram_free_mb") or 0),
+                vram_total_mb=vram_total_mb,
+                vram_free_mb=vram_free_mb,
                 ram_free_mb=int(hw.get("ram_free_mb") or 8192),
-                backend=hw.get("backend", "cpu"),  # type: ignore[arg-type]
+                backend=backend,
                 model_size_mb=model_size_mb,
                 ram_reserve_mb=ram_reserve,
             )
 
-            base_cmd = [
-                str(binary),
-                "-m",
-                str(model_path),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.llama_port),
-                "-c",
-                str(plan.ctx),
-                "-ngl",
-                str(plan.ngl),
-                "-t",
-                str(plan.threads),
-            ]
             # Pass --mmproj automatically for Vision-capable GGUF models
+            mmproj_path: Path | None = None
             try:
                 with db_session() as conn:
                     mrow = conn.execute(
@@ -655,19 +676,33 @@ class LocalRuntimeManager:
                 if mrow and mrow["is_vision"] and mrow["mmproj_filename"]:
                     mm_path = config.MODELS_CACHE_DIR / Path(mrow["mmproj_filename"]).name
                     if mm_path.exists():
-                        base_cmd.extend(["--mmproj", str(mm_path)])
+                        mmproj_path = mm_path
             except Exception:
                 pass
 
-            creation_flags = 0x08000000 if platform.system() == "Windows" else 0
-            # Try with flash-attn + reasoning-budget first, fallback cleanly for older llama-server binaries
-            cmd_variants = [
-                [*base_cmd, "-fa", "on", "--reasoning-budget", "512"],
-                base_cmd,
-            ]
+            accel = build_acceleration_plan(
+                model_path,
+                plan=plan,
+                backend=backend,
+                vram_total_mb=vram_total_mb,
+                vram_free_mb=vram_free_mb,
+                model_size_mb=model_size_mb,
+                draft_dirs=[config.DRAFTS_CACHE_DIR, config.MODELS_CACHE_DIR],
+                speculative_enabled=speculative_enabled,
+            )
+            cmd_variants = build_llama_cmd_variants(
+                binary,
+                model_path,
+                port=self.llama_port,
+                plan=plan,
+                accel=accel,
+                mmproj_path=mmproj_path,
+            )
 
+            creation_flags = 0x08000000 if platform.system() == "Windows" else 0
             last_exit_detail = ""
-            for variant_idx, cmd in enumerate(cmd_variants):
+            for variant_idx, (cmd, spec_active) in enumerate(cmd_variants):
+                is_last_variant = variant_idx == len(cmd_variants) - 1
                 self._close_log_fh()
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 log_fh = self.log_path.open("wb")
@@ -685,9 +720,9 @@ class LocalRuntimeManager:
                     self.loaded_model_path = str(model_path)
                     self.last_used_at = time.time()
 
-                # Check early exit within 2s so unsupported flags fall back quickly
+                # Check early exit within 3s so unsupported flags or incompatible drafts fall back cleanly
                 early_failed = False
-                for _ in range(4):
+                for _ in range(6):
                     await asyncio.sleep(0.5)
                     if proc.poll() is not None:
                         early_failed = True
@@ -695,7 +730,7 @@ class LocalRuntimeManager:
                 if early_failed:
                     last_exit_detail = self._read_log_tail()
                     self.unload()
-                    if variant_idx == 0:
+                    if not is_last_variant:
                         continue
                     raise RuntimeError(
                         f"llama-server exited unexpectedly while loading {label_name}."
@@ -703,11 +738,15 @@ class LocalRuntimeManager:
                     )
 
                 deadline = time.time() + 90.0
+                crashed_during_wait = False
                 async with httpx.AsyncClient(timeout=3.0) as client:
                     while time.time() < deadline:
                         if proc.poll() is not None:
                             last_exit_detail = self._read_log_tail()
                             self.unload()
+                            if not is_last_variant:
+                                crashed_during_wait = True
+                                break
                             raise RuntimeError(
                                 f"llama-server exited unexpectedly while loading {label_name}."
                                 + (f" Log: {last_exit_detail}" if last_exit_detail else "")
@@ -716,13 +755,27 @@ class LocalRuntimeManager:
                             resp = await client.get(f"{self.base_url}/health")
                             if resp.status_code == 200:
                                 self.last_used_at = time.time()
+                                self._loaded_spec_enabled = speculative_enabled
+                                self.active_acceleration = {
+                                    "enabled": spec_active,
+                                    "spec_type": accel.spec_type if spec_active else "",
+                                    "draft_model": accel.draft_model_name if spec_active else "",
+                                    "kv_cache": accel.kv_cache_type if not is_last_variant else "f16",
+                                    "backend": str(backend),
+                                    "last_spec_acceptance": 0.0,
+                                }
                                 return label_name
                         except Exception:
                             pass
                         await asyncio.sleep(0.5)
 
+                if crashed_during_wait:
+                    continue
+
                 last_exit_detail = self._read_log_tail()
                 self.unload()
+                if not is_last_variant:
+                    continue
                 raise TimeoutError(
                     "Timed out waiting for local llama-server to become ready."
                     + (f" Log: {last_exit_detail}" if last_exit_detail else "")
@@ -739,6 +792,7 @@ class LocalRuntimeManager:
         on_status: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> AsyncIterator[str]:
         # Branch 1: Explicit Ollama model
+        self.last_request_metrics = {}
         if model_ref.startswith("ollama:"):
             ollama_name = model_ref.split("ollama:", 1)[1].strip()
             self.active_jobs += 1
@@ -806,7 +860,13 @@ class LocalRuntimeManager:
         await self.ensure_model_loaded(model_ref or str(gguf_path))
         self.active_jobs += 1
         started = time.perf_counter()
+        first_token_at: float | None = None
         emitted = 0
+        timings_tps = 0.0
+        timings_comp = 0
+        timings_pp = 0.0
+        draft_n = 0
+        draft_acc = 0
         reasoning_buf: list[str] = []
         notified_thinking = False
         payload = {
@@ -834,11 +894,24 @@ class LocalRuntimeManager:
                             data = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+                        tim = data.get("timings")
+                        if isinstance(tim, dict):
+                            if float(tim.get("predicted_per_second") or 0.0) > 0:
+                                timings_tps = float(tim["predicted_per_second"])
+                            if int(tim.get("predicted_n") or 0) > 0:
+                                timings_comp = int(tim["predicted_n"])
+                            if float(tim.get("prompt_per_second") or 0.0) > 0:
+                                timings_pp = float(tim["prompt_per_second"])
+                            if int(tim.get("draft_n") or 0) > 0:
+                                draft_n = int(tim["draft_n"])
+                                draft_acc = int(tim.get("draft_n_accepted") or 0)
                         choices = data.get("choices") or []
                         if choices:
                             delta = choices[0].get("delta") or {}
                             content = delta.get("content")
                             if content:
+                                if first_token_at is None:
+                                    first_token_at = time.perf_counter()
                                 emitted += 1
                                 yield content
                             else:
@@ -851,12 +924,26 @@ class LocalRuntimeManager:
             if emitted == 0 and reasoning_buf:
                 fallback_text = "".join(reasoning_buf).strip()
                 if fallback_text:
+                    if first_token_at is None:
+                        first_token_at = time.perf_counter()
                     emitted = len(fallback_text.split())
                     yield fallback_text
         finally:
-            elapsed = max(0.05, time.perf_counter() - started)
-            if emitted > 0:
-                self.last_tps = round(emitted / elapsed, 2)
+            gen_elapsed = max(0.05, time.perf_counter() - (first_token_at or started))
+            final_tps = round(timings_tps, 2) if timings_tps > 0 else (round(emitted / gen_elapsed, 2) if emitted > 0 else 0.0)
+            spec_acc = round(draft_acc / draft_n, 3) if draft_n > 0 else 0.0
+            if final_tps > 0:
+                self.last_tps = final_tps
+            if draft_n > 0:
+                self.active_acceleration["last_spec_acceptance"] = spec_acc
+            self.last_request_metrics = {
+                "tps": final_tps,
+                "completion_tokens": timings_comp,
+                "prompt_tps": round(timings_pp, 1),
+                "draft_n": draft_n,
+                "draft_n_accepted": draft_acc,
+                "spec_acceptance": spec_acc,
+            }
             self.active_jobs = max(0, self.active_jobs - 1)
             self.last_used_at = time.time()
 
@@ -1007,6 +1094,7 @@ class LocalRuntimeManager:
             "loaded_model": self.loaded_model if self.is_llama_running() else "",
             "active_jobs": self.active_jobs,
             "last_tps": self.last_tps,
+            "acceleration": dict(self.active_acceleration),
             "binary_download": dict(self.binary_download_state),
             "ollama_running": ollama_ok,
             "ollama_models": ollama_models,

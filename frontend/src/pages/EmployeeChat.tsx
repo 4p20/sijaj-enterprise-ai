@@ -12,6 +12,7 @@ import {
   HardDrive,
   Languages,
   LogOut,
+  Mail,
   Menu,
   Moon,
   Paperclip,
@@ -33,6 +34,7 @@ import {
   ChatMessage,
   Conversation,
   DomainMode,
+  EmailDraftItem,
   RouteDecision,
   RoutingMode,
   streamChatMessage,
@@ -41,6 +43,7 @@ import { useApp } from "../store/appStore";
 import { SiyajLogo } from "../components/ui/SiyajLogo";
 import { TelemetryBar } from "../components/chat/TelemetryBar";
 import { MarkdownContent } from "../components/chat/MarkdownContent";
+import { EmailDraftCard } from "../components/chat/EmailDraftCard";
 import { formatBytes, routeSignalStyle } from "../lib/utils";
 
 const RedactionReceipt: React.FC<{
@@ -266,6 +269,9 @@ export const EmployeeChat: React.FC = () => {
     setSelectedModel,
     selectedNodeId,
     setSelectedNodeId,
+    unreadEmailReplies,
+    pendingChatPrompt,
+    setPendingChatPrompt,
     t,
   } = useApp();
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -305,6 +311,13 @@ export const EmployeeChat: React.FC = () => {
       .then((pol) => setDebugOutbound(Boolean(pol.debug_outbound_payload)))
       .catch(() => {});
   }, [user?.role]);
+
+  useEffect(() => {
+    if (pendingChatPrompt) {
+      setInput(pendingChatPrompt);
+      setPendingChatPrompt("");
+    }
+  }, [pendingChatPrompt, setPendingChatPrompt]);
 
   const toggleDebugOutbound = async () => {
     if (user?.role !== "admin") return;
@@ -748,10 +761,23 @@ export const EmployeeChat: React.FC = () => {
               prev.map((m) => (m.id === tempAsstId ? { ...m, content: m.content + text } : m))
             );
           },
+          onEmailDraftCreated: (ev) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === tempAsstId
+                  ? { ...m, email_drafts: [...(m.email_drafts || []), ev.draft] }
+                  : m
+              )
+            );
+          },
           onDone: (done) => {
             const ttft = Number(done.ttft_ms || 0);
             const tps = Number(done.tokens_per_sec || 0);
             const doneId = String(done.message_id || tempAsstId);
+            const cleanContent = typeof done.clean_content === "string" ? done.clean_content : null;
+            const doneDrafts = Array.isArray(done.email_drafts)
+              ? (done.email_drafts as EmailDraftItem[])
+              : undefined;
             setLastTtft(ttft);
             setLastTps(tps);
             setQueuePos(0);
@@ -762,6 +788,8 @@ export const EmployeeChat: React.FC = () => {
                   ? {
                       ...m,
                       id: doneId,
+                      content: cleanContent !== null ? cleanContent : m.content,
+                      email_drafts: doneDrafts && doneDrafts.length > 0 ? doneDrafts : m.email_drafts,
                       route_path: String(done.route_path || m.route_path || ""),
                       node_name: String(done.node_name || m.node_name || ""),
                       provider_name: String(done.provider_name || m.provider_name || ""),
@@ -921,6 +949,22 @@ export const EmployeeChat: React.FC = () => {
             >
               <Wifi size={14} strokeWidth={1.5} className="text-[#3B82F6]" />
               <span>{t("connectDevices")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("email")}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-xs rounded-md border border-subtle bg-inputbg text-txtprimary hover:bg-elevated hover:border-strong"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Mail size={14} strokeWidth={1.5} className="text-[#F59E0B]" />
+                <span>{t("myEmail")}</span>
+              </span>
+              {unreadEmailReplies > 0 && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[rgba(16,185,129,0.18)] text-[#10B981] text-[10px] font-mono">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#10B981]" />
+                  {unreadEmailReplies}
+                </span>
+              )}
             </button>
             {user?.role === "admin" && (
               <button
@@ -1139,6 +1183,31 @@ export const EmployeeChat: React.FC = () => {
                         )
                       ) : (
                         <p className="text-sm whitespace-pre-wrap leading-relaxed text-txtprimary">{msg.content}</p>
+                      )}
+
+                      {msg.role === "assistant" && msg.email_drafts && msg.email_drafts.length > 0 && (
+                        <div className="space-y-2">
+                          {msg.email_drafts.map((dr) => (
+                            <EmailDraftCard
+                              key={dr.id}
+                              draft={dr}
+                              onUpdated={(updated) => {
+                                setMessages((prev) =>
+                                  prev.map((m) =>
+                                    m.id === msg.id
+                                      ? {
+                                          ...m,
+                                          email_drafts: (m.email_drafts || []).map((x) =>
+                                            x.id === updated.id ? updated : x
+                                          ),
+                                        }
+                                      : m
+                                  )
+                                );
+                              }}
+                            />
+                          ))}
+                        </div>
                       )}
 
                       {msg.role === "assistant" && (

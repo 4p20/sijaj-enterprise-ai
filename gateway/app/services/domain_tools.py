@@ -448,6 +448,75 @@ def _parse_header_role(header: str) -> str | None:
     return None
 
 
+def _parse_vat_header_role(header: str) -> str | None:
+    h = header.lower().strip()
+    if any(k in h for k in ("رقم الفاتورة", "invoice no", "invoice #", "invoice id", "inv-", "فاتورة")):
+        return "invoice_id"
+    if any(k in h for k in ("قبل الضريبة", "قبل الضريبه", "subtotal", "pre-tax", "pre tax", "net amount", "المبلغ قبل")):
+        return "subtotal"
+    if any(k in h for k in ("قيمة الضريبة", "مبلغ الضريبة", "الضريبة", "ضريبة", "vat", "tax")):
+        return "vat"
+    if any(k in h for k in ("شامل الضريبة", "بعد الضريبة", "الإجمالي", "الاجمالي", "gross total", "total")):
+        return "total"
+    if any(k in h for k in ("المبلغ", "amount")):
+        return "subtotal"
+    return None
+
+
+def _extract_vat_invoices(text: str) -> list[dict[str, Any]]:
+    """Detect Markdown/tabular VAT invoice tables and compute exact 15% Saudi VAT per row and total."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        cells = _split_row_cells(line)
+        if len(cells) < 2:
+            continue
+        role_map: dict[int, str] = {}
+        for idx, cell in enumerate(cells):
+            role = _parse_vat_header_role(cell)
+            if role and role not in role_map.values():
+                role_map[idx] = role
+        if "subtotal" not in role_map.values() or not ("vat" in role_map.values() or "invoice_id" in role_map.values()):
+            continue
+
+        invoices: list[dict[str, Any]] = []
+        for j in range(i + 1, min(len(lines), i + 60)):
+            rline = lines[j].strip()
+            if not rline:
+                if invoices:
+                    break
+                continue
+            if re.match(r"^[\s|:\-]+$", rline) or re.match(r"^\[Page\s+\d+\]$", rline, re.IGNORECASE):
+                continue
+            if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("#") or rline.startswith("[Extracted Table"):
+                break
+            rcells = _split_row_cells(rline)
+            if len(rcells) < 2:
+                if invoices:
+                    break
+                continue
+            row_dict: dict[str, Any] = {}
+            for col_idx, role in role_map.items():
+                if col_idx < len(rcells):
+                    row_dict[role] = rcells[col_idx]
+            label = str(row_dict.get("invoice_id") or rcells[0]).strip().lower()
+            if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع", "الإجمالي الكلي", "الاجمالي الكلي"):
+                continue
+            sub_val = _d(row_dict.get("subtotal"))
+            if sub_val > _ZERO:
+                calc = calc_saudi_vat(sub_val, rate=15, inclusive=False)
+                invoices.append(
+                    {
+                        "invoice_id": str(row_dict.get("invoice_id") or rcells[0]).strip(),
+                        "net_amount": calc["net_amount"],
+                        "vat_amount": calc["vat_amount"],
+                        "gross_total": calc["gross_total"],
+                    }
+                )
+        if invoices:
+            return invoices
+    return []
+
+
 def _split_row_cells(line: str) -> list[str]:
     if "|" in line:
         return [c.strip() for c in line.strip().strip("|").split("|")]
@@ -585,12 +654,26 @@ def format_verified_calculations_xml(
         lines.append(f"GROSS_PROFIT: {_fmt_money(t['gross_profit'], k_factor)} ({t['gross_margin_pct']}%)")
         lines.append(f"TOP_BRANCH_BY_PROFIT: {stmt['top_branch_by_profit']}")
         lines.append(f"TOP_BRANCH_BY_MARGIN: {stmt['top_branch_by_margin']}")
+    vat_block = results.get("vat_invoices")
+    if vat_block:
+        lines.append("VAT_INVOICES (15% Saudi VAT):")
+        lines.append("Invoice | Pre-Tax Subtotal | VAT 15% | Gross Total")
+        for inv in vat_block["invoices"]:
+            lines.append(
+                f"{inv['invoice_id']} | {_fmt_money(inv['net_amount'], k_factor)} | "
+                f"{_fmt_money(inv['vat_amount'], k_factor)} | {_fmt_money(inv['gross_total'], k_factor)}"
+            )
+        vt = vat_block["totals"]
+        lines.append(
+            f"VAT_INVOICES_TOTAL | {_fmt_money(vt['net_amount'], k_factor)} | "
+            f"{_fmt_money(vt['vat_amount'], k_factor)} | {_fmt_money(vt['gross_total'], k_factor)}"
+        )
     lines.append("</VERIFIED_CALCULATIONS>")
     return "\n".join(lines)
 
 
 def detect_and_run_verified_calculations(text: str) -> tuple[list[str], dict[str, Any], str]:
-    """Automatically detect tabular financial statements inside prompt/attachments and compute exact Decimal totals."""
+    """Automatically detect tabular financial statements & VAT invoices and compute exact Decimal totals."""
     tools_used: list[str] = []
     results: dict[str, Any] = {}
     branches = _extract_branch_tables(text)
@@ -598,6 +681,20 @@ def detect_and_run_verified_calculations(text: str) -> tuple[list[str], dict[str
         stmt = calc_income_statement(branches)
         tools_used.append("income_statement")
         results["income_statement"] = stmt
+    invoices = _extract_vat_invoices(text)
+    if invoices:
+        tot_net = sum((_d(inv["net_amount"]) for inv in invoices), _ZERO)
+        tot_vat = sum((_d(inv["vat_amount"]) for inv in invoices), _ZERO)
+        tot_gross = sum((_d(inv["gross_total"]) for inv in invoices), _ZERO)
+        tools_used.append("saudi_vat")
+        results["vat_invoices"] = {
+            "invoices": invoices,
+            "totals": {
+                "net_amount": str(_r2(tot_net)),
+                "vat_amount": str(_r2(tot_vat)),
+                "gross_total": str(_r2(tot_gross)),
+            },
+        }
     if not tools_used:
         return [], {}, ""
     return tools_used, results, format_verified_calculations_xml(results, tools_used=tools_used)

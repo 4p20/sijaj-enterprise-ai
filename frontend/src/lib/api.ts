@@ -39,12 +39,80 @@ export interface AttachmentMeta {
   preview_url?: string;
 }
 
+export interface EmailDraftItem {
+  id: string;
+  user_id: string;
+  conversation_id: string;
+  message_id: string;
+  status: "pending_approval" | "sending" | "approved_sent" | "rejected" | "failed";
+  to_addresses: string[];
+  cc_addresses: string[];
+  subject: string;
+  body_text: string;
+  in_reply_to_message_id?: string | null;
+  sent_message_id?: string | null;
+  error_message?: string;
+  created_at: string;
+  approved_at?: string | null;
+  sent_at?: string | null;
+}
+
+export interface EmailConfigItem {
+  id: string;
+  user_id: string;
+  email_address: string;
+  display_name: string;
+  provider_preset: "gmail" | "outlook" | "custom";
+  smtp_host: string;
+  smtp_port: number;
+  smtp_security: "starttls" | "ssl";
+  imap_host: string;
+  imap_port: number;
+  imap_security: "ssl" | "starttls";
+  has_password: boolean;
+  is_active: boolean;
+  last_verified_at?: string | null;
+  last_sync_at?: string | null;
+  updated_at?: string;
+}
+
+export interface TrackedEmailThread {
+  id: string;
+  user_id: string;
+  draft_id: string;
+  subject: string;
+  recipient_email: string;
+  rfc_message_id: string;
+  status: "awaiting_reply" | "replied" | "closed";
+  reply_count: number;
+  has_unread_reply: boolean;
+  latest_reply_from: string;
+  latest_reply_date: string;
+  latest_reply_preview: string;
+  last_checked_at?: string | null;
+  created_at: string;
+}
+
+export interface InboxEmailMessage {
+  uid: string;
+  message_id: string;
+  in_reply_to: string;
+  references: string;
+  from: string;
+  from_address: string;
+  subject: string;
+  date: string;
+  preview: string;
+  body: string;
+}
+
 export interface ChatMessage {
   id: string;
   conversation_id: string;
   role: "user" | "assistant" | "system";
   content: string;
   attachments?: AttachmentMeta[];
+  email_drafts?: EmailDraftItem[];
   route_path?: string;
   node_id?: string;
   node_name?: string;
@@ -301,6 +369,7 @@ export interface StreamHandlers {
   onNode?: (data: Record<string, unknown>) => void;
   onQueue?: (data: { queue_position: number }) => void;
   onDelta?: (text: string) => void;
+  onEmailDraftCreated?: (data: { message_id: string; draft: EmailDraftItem }) => void;
   onDone?: (data: Record<string, unknown>) => void;
   onError?: (message: string) => void;
 }
@@ -378,6 +447,7 @@ export async function streamChatMessage(
       else if (eventName === "node") handlers.onNode?.(parsed);
       else if (eventName === "queue") handlers.onQueue?.(parsed);
       else if (eventName === "delta") handlers.onDelta?.(parsed.text || "");
+      else if (eventName === "email_draft_created") handlers.onEmailDraftCreated?.(parsed);
       else if (eventName === "done") handlers.onDone?.(parsed);
       else if (eventName === "error") handlers.onError?.(parsed.message || "Error");
     } catch {

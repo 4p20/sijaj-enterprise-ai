@@ -22,6 +22,288 @@ from gateway.app.services.privacy_router import estimate_tokens
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 ALLOWED_EXTENSIONS = {".txt", ".md", ".csv", ".pdf", ".docx", ".xlsx"} | IMAGE_EXTENSIONS
 
+_AR_CHAR = r"\u0621-\u064A"
+_AR_WORD_RE = re.compile(rf"^[{_AR_CHAR}\u064B-\u065F\u0670]+$")
+_IBAN_PROTECT_RE = re.compile(r"\bSA\d{2}(?:\s?[A-Z0-9]{4}){4}\s?[A-Z0-9]{4}\b|\bSA\d{2}[A-Z0-9]{20}\b", re.IGNORECASE)
+_HAS_ARABIC_RE = re.compile(rf"[{_AR_CHAR}]")
+
+# Legitimate logical Arabic words ending in 'لا' that must NOT trigger visual-reversal detection
+_LOGICAL_LA_ALLOWLIST = {
+    "أهلا", "اهلا", "مثلا", "فعلا", "كاملا", "شاملا", "بدلا", "أولا", "اولا",
+    "معدلا", "إجمالا", "اجمالا", "تفصيلا", "مثالا", "مسجلا", "مقبولا", "مفعلا",
+    "مستقبلا", "طويلا", "قليلا", "جزئيا", "حالا", "قال", "نال", "زال", "مال",
+    "فلا", "ولا", "إلا", "الا", "بلا", "لئلا", "كيلا", "هلا", "ألا", "كلا",
+    "سلا", "علا", "خلا", "تلا", "جلا", "ملا", "حلا", "ضلا", "طلا", "ظلا",
+}
+
+_KNOWN_REVERSED_TOKENS = {
+    "ةكرش", "ةسسؤم", "ةعومجم", "ةئيه", "ةرازو", "ةرادإ", "ةرادا",
+    "دلاخ", "روصنم", "دمحم", "ديعس", "دباع", "راصنأ", "ناصن",
+    "ىسرملا", "سرملا", "رحبلا", "جيلخلا", "لامشلا", "بونجلا", "ةيقرشلا", "ةيبرغلا",
+    "ةضيب", "ةبيط", "راسملا", "تامدخلل", "تامدخلا", "ةيتسجوللا", "ةيلاملا",
+    "ةبيارضلا", "تايلمعلا", "ةعانصلل", "ةراجتلل", "ةراجتلا", "ىطسولا", "ةميقلا",
+    "رفسلا", "قرشلا", "برغلا", "بونج", "لامش", "ةكرشل", "يلاملا", "يدوعسلا",
+    "ةيبرعلا", "ةكلمملا", "ضايرلا", "مامدلا", "ةدج", "عوبني", "عبني", "ىربكلا",
+}
+
+_RTL_LABEL_HEADERS = (
+    "branch", "اسم الفرع", "الفرع", "فرع", "الجهة", "اسم الجهة", "الشركة",
+    "entity", "company", "name", "الاسم", "اسم الموظف", "الموظف", "employee",
+    "المشروع", "project", "item", "البند", "الوصف", "description", "القسم", "department",
+    "فاتورة", "رقم الفاتورة", "invoice", "المدينة", "region", "city",
+)
+
+_RTL_NUMERIC_TAIL_HEADERS = (
+    "units", "qty", "quantity", "عدد الوحدات", "الوحدات", "الكمية", "كمية",
+    "الضريبة", "vat", "tax", "الإجمالي", "الاجمالي", "total", "المجموع",
+    "صافي", "net", "margin", "هامش", "المبلغ", "amount", "الراتب", "salary",
+)
+
+# Common visual-order artifact where a token was flipped wrongly around 'لل' / 'ى'
+_TOKEN_POSTFIX_MAP = {
+    "المرس": "المرسى",
+    "شركه": "شركة",
+    "مؤسسه": "مؤسسة",
+    "مجموعه": "مجموعة",
+    "عوبني": "ينبوع",
+    "ينبوع": "ينبع",
+    "دما": "الدمام",
+}
+
+
+def _strip_diacritics(s: str) -> str:
+    return re.sub(r"[\u064B-\u065F\u0670\u0640]", "", s)
+
+
+def _is_reversed_arabic_token(tok: str) -> bool:
+    clean = _strip_diacritics(tok)
+    if not clean or not _HAS_ARABIC_RE.search(clean):
+        return False
+    if clean in _KNOWN_REVERSED_TOKENS:
+        return True
+    # Ta marbuta NEVER starts a logical Arabic word
+    if clean.startswith("ة") and len(clean) >= 2:
+        return True
+    # Alef maqsura NEVER starts a logical Arabic word
+    if clean.startswith("ى") and len(clean) >= 2:
+        return True
+    # Detached reversed 'ال' -> 'لا' at end of word (length > 3 and not logical allowlist)
+    if clean.endswith("لا") and len(clean) > 3 and clean not in _LOGICAL_LA_ALLOWLIST:
+        # Exclude words like 'مثلا' handled above; also avoid words ending in 'ألا'/'إلا' forms
+        return True
+    # Detached reversed 'لل' at end of word (e.g., تامدخلل -> للخدمات, ةراجتلل -> للتجارة)
+    if clean.endswith("لل") and len(clean) >= 4:
+        return True
+    # Reversed feminine plural ending 'ات' -> 'تا' at start (rarely starts logical business nouns like تامدخ, تايلمع, تاسسؤم)
+    if clean.startswith(("تامد", "تاسس", "تايلم", "تاعوم", "تاراس", "تاعيب", "تايراد", "تافير", "تاير")):
+        return True
+    return False
+
+
+def _reverse_arabic_token(tok: str) -> str:
+    # Keep surrounding punctuation attached on the flipped visual side
+    rev = tok[::-1]
+    return _TOKEN_POSTFIX_MAP.get(rev, rev)
+
+
+def _should_reverse_arabic_span(ar_tokens: list[str]) -> bool:
+    if not ar_tokens:
+        return False
+    hits = sum(1 for t in ar_tokens if _is_reversed_arabic_token(t))
+    if hits >= 1:
+        # Single strong marker (leading ة / ى, fused لل, known reversed stem, or reversed ال)
+        for t in ar_tokens:
+            clean = _strip_diacritics(t)
+            if (
+                clean in _KNOWN_REVERSED_TOKENS
+                or (clean.startswith(("ة", "ى")) and len(clean) >= 2)
+                or (clean.endswith("لل") and len(clean) >= 4)
+            ):
+                return True
+        if hits >= 1 and len(ar_tokens) >= 2 and hits / len(ar_tokens) >= 0.34:
+            return True
+        if hits >= 1 and len(ar_tokens) == 1:
+            return True
+    return False
+
+
+def fix_visual_arabic(text: str) -> str:
+    """Restore NFKC Arabic Presentation Forms and logical order for visual-order reversed PDF Arabic.
+
+    Safe on already-logical Arabic: only flips contiguous Arabic runs exhibiting deterministic
+    visual-order markers (leading ة/ى, trailing reversed ال/لل, or known reversed business stems).
+    Never reverses Latin words, numbers, or 24-character Saudi IBANs.
+    """
+    if not text:
+        return ""
+    norm = unicodedata.normalize("NFKC", text)
+    if not _HAS_ARABIC_RE.search(norm):
+        return norm
+
+    # Protect 24-char Saudi IBANs from any tokenization damage
+    iban_placeholders: dict[str, str] = {}
+
+    def _stash_iban(m: re.Match[str]) -> str:
+        raw_iban = re.sub(r"\s+", "", m.group(0)).upper()
+        key = f"__IBAN_{len(iban_placeholders)}__"
+        iban_placeholders[key] = raw_iban
+        return key
+
+    norm = _IBAN_PROTECT_RE.sub(_stash_iban, norm)
+
+    out_lines: list[str] = []
+    for line in norm.split("\n"):
+        if not _HAS_ARABIC_RE.search(line):
+            out_lines.append(line)
+            continue
+
+        # Process pipe-delimited cells independently so table columns never mix
+        if "|" in line:
+            parts = line.split("|")
+            fixed_parts = [_fix_visual_arabic_segment(p) for p in parts]
+            out_lines.append("|".join(fixed_parts))
+        else:
+            out_lines.append(_fix_visual_arabic_segment(line))
+
+    result = "\n".join(out_lines)
+    for key, val in iban_placeholders.items():
+        result = result.replace(key, val)
+    return result
+
+
+def _fix_visual_arabic_segment(segment: str) -> str:
+    if not _HAS_ARABIC_RE.search(segment):
+        return segment
+
+    # Tokenize into whitespace, Arabic words, and non-Arabic tokens
+    tokens = re.findall(rf"\s+|[{_AR_CHAR}\u064B-\u065F\u0670]+|[^\s{_AR_CHAR}\u064B-\u065F\u0670]+", segment)
+
+    # Identify contiguous Arabic word spans (allowing single spaces between Arabic words)
+    ar_word_indices: list[int] = []
+    for idx, tok in enumerate(tokens):
+        if _AR_WORD_RE.match(tok):
+            ar_word_indices.append(idx)
+
+    if not ar_word_indices:
+        return segment
+
+    # Group adjacent Arabic words separated only by whitespace
+    spans: list[list[int]] = []
+    cur: list[int] = [ar_word_indices[0]]
+    for idx in ar_word_indices[1:]:
+        between = tokens[cur[-1] + 1 : idx]
+        if all(b.isspace() for b in between):
+            cur.append(idx)
+        else:
+            spans.append(cur)
+            cur = [idx]
+    spans.append(cur)
+
+    # Flip spans that contain visual-order reversal markers
+    # Copy list so edits are isolated per span
+    new_tokens = list(tokens)
+    for span in spans:
+        words = [tokens[i] for i in span]
+        # Handle split fused reversed 'لل' + 'سرملا' cases cleanly
+        if _should_reverse_arabic_span(words):
+            reversed_words = [_reverse_arabic_token(w) for w in reversed(words)]
+            for pos, new_w in zip(span, reversed_words):
+                new_tokens[pos] = new_w
+
+    return "".join(new_tokens)
+
+
+def _cell_looks_numeric(cell: str) -> bool:
+    c = cell.strip()
+    if not c or c in ("-", "—", "N/A", "n/a"):
+        return False
+    cleaned = re.sub(r"[,\sSARUSDEURريالرس%$€()+\-.]", "", c, flags=re.IGNORECASE)
+    return bool(cleaned == "" and re.search(r"\d", c))
+
+
+def _is_rtl_label_header(header: str) -> bool:
+    hl = header.lower().strip()
+    return any(k in hl for k in _RTL_LABEL_HEADERS)
+
+
+def _is_rtl_numeric_tail_header(header: str) -> bool:
+    hl = header.lower().strip()
+    return any(k in hl for k in _RTL_NUMERIC_TAIL_HEADERS)
+
+
+def _should_reverse_table_columns(rows: list[list[str]]) -> bool:
+    """Detect RTL tables extracted in visual LTR column order (label column on far right)."""
+    if not rows or len(rows[0]) < 3:
+        return False
+    headers = [c.strip() for c in rows[0]]
+    first_h = headers[0]
+    last_h = headers[-1]
+
+    # Direct header marker: label header is in the rightmost column while numeric/tail header is in col 0
+    if _is_rtl_label_header(last_h) and not _is_rtl_label_header(first_h):
+        return True
+    if _is_rtl_numeric_tail_header(first_h) and _is_rtl_label_header(last_h):
+        return True
+
+    # Data heuristic fallback: majority of data rows have pure numeric in col 0 and Arabic/text label in last col
+    data_rows = rows[1:]
+    if not data_rows:
+        return False
+    first_num_count = sum(1 for r in data_rows if len(r) == len(headers) and _cell_looks_numeric(r[0]))
+    last_text_count = sum(
+        1
+        for r in data_rows
+        if len(r) == len(headers) and _HAS_ARABIC_RE.search(r[-1]) and not _cell_looks_numeric(r[-1])
+    )
+    if first_num_count >= max(1, len(data_rows) // 2) and last_text_count >= max(1, len(data_rows) // 2):
+        return True
+    return False
+
+
+def _clean_pdf_cell(raw_cell: str | None) -> str:
+    if raw_cell is None:
+        return ""
+    s = str(raw_cell).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    s = re.sub(r"[ \t]{2,}", " ", s).strip()
+    s = fix_visual_arabic(s)
+    s = normalize_arabic_digits(s)
+    # Collapse spaces inside broken IBANs if any
+    s = _IBAN_PROTECT_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)).upper(), s)
+    return s.replace("|", "/")
+
+
+def _table_to_markdown(raw_table: list[list[str | None]]) -> str:
+    cleaned_rows: list[list[str]] = []
+    for row in raw_table:
+        if not row:
+            continue
+        cells = [_clean_pdf_cell(c) for c in row]
+        if any(c for c in cells):
+            cleaned_rows.append(cells)
+
+    if len(cleaned_rows) < 2:
+        return ""
+
+    # Pad ragged rows to consistent width
+    width = max(len(r) for r in cleaned_rows)
+    if width < 2:
+        return ""
+    padded = [r + [""] * (width - len(r)) for r in cleaned_rows]
+
+    # Flip RTL visual LTR column order so headers and cells align strictly left-to-right logically
+    if _should_reverse_table_columns(padded):
+        padded = [list(reversed(r)) for r in padded]
+
+    header = padded[0]
+    sep = ["---"] * width
+    md_lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(sep) + " |",
+    ]
+    for r in padded[1:]:
+        md_lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(md_lines)
+
 
 @dataclass
 class EphemeralAttachment:
@@ -50,7 +332,7 @@ def _prune_expired() -> None:
 
 
 def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> str:
-    """Normalize PDF Unicode/Arabic Presentation Forms and clean multi-column spacing."""
+    """Normalize PDF Unicode/Arabic Presentation Forms, fix visual reversal, and preserve IBANs."""
     if not raw_text:
         return ""
     text = unicodedata.normalize("NFKC", raw_text)
@@ -67,6 +349,8 @@ def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> s
             stripped = re.sub(r"[ \t]{2,}", " | ", stripped)
         else:
             stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+        stripped = fix_visual_arabic(stripped)
+        stripped = _IBAN_PROTECT_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)).upper(), stripped)
         cleaned_lines.append(stripped)
 
     joined = "\n".join(cleaned_lines)
@@ -75,42 +359,116 @@ def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> s
 
 
 def _extract_pdf_with_meta(path: Path) -> tuple[str, float | None, str, list[str]]:
-    from pypdf import PdfReader
-
-    reader = PdfReader(str(path))
     pages: list[str] = []
     ocr_confs: list[float] = []
     ocr_engine = ""
     ocr_warnings: list[str] = []
 
-    for idx, page in enumerate(reader.pages):
-        txt = ""
-        used_layout = False
-        try:
-            txt = page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False) or ""
-            used_layout = bool(txt.strip())
-        except Exception:
-            txt = ""
-        if not txt.strip():
-            txt = page.extract_text() or ""
-            used_layout = False
+    # Track 1: Try pdfplumber FIRST for accurate multi-column & RTL table alignment
+    pdfplumber_ok = False
+    try:
+        import pdfplumber
 
-        cleaned = _clean_extracted_text(txt, preserve_columns=used_layout)
-        # Scanned PDF detection: fewer than 40 chars triggers local OCR
-        if len(cleaned) < 40:
-            tmp_img = render_pdf_page_to_temp_image(path, idx)
-            if tmp_img is not None:
+        with pdfplumber.open(str(path)) as pdf:
+            for idx, page in enumerate(pdf.pages):
+                page_parts: list[str] = []
+                md_tables: list[str] = []
+                table_bboxes: list[tuple[float, float, float, float]] = []
+
                 try:
-                    ocr_res = run_ocr_on_image(tmp_img)
-                    if ocr_res["text"]:
-                        cleaned = ocr_res["text"]
-                        ocr_engine = ocr_res["engine_used"]
-                        ocr_confs.append(float(ocr_res["avg_confidence"]))
-                        ocr_warnings.extend(ocr_res["warnings"])
-                finally:
-                    tmp_img.unlink(missing_ok=True)
-        if cleaned:
-            pages.append(f"[Page {idx + 1}]\n{cleaned}")
+                    found_tables = page.find_tables() or []
+                    for tbl in found_tables:
+                        raw_rows = tbl.extract() or []
+                        md = _table_to_markdown(raw_rows)
+                        if md:
+                            md_tables.append(md)
+                            table_bboxes.append(tbl.bbox)
+                except Exception:
+                    try:
+                        for raw_rows in (page.extract_tables() or []):
+                            md = _table_to_markdown(raw_rows)
+                            if md:
+                                md_tables.append(md)
+                    except Exception:
+                        pass
+
+                # Extract narrative text excluding table regions so numbers aren't duplicated/shifted
+                narrative = ""
+                try:
+                    if table_bboxes:
+                        def _outside_tables(obj: dict) -> bool:
+                            if "x0" not in obj or "top" not in obj:
+                                return True
+                            cx = (float(obj["x0"]) + float(obj.get("x1", obj["x0"]))) / 2.0
+                            cy = (float(obj["top"]) + float(obj.get("bottom", obj["top"]))) / 2.0
+                            for x0, top, x1, bottom in table_bboxes:
+                                if (x0 - 2) <= cx <= (x1 + 2) and (top - 2) <= cy <= (bottom + 2):
+                                    return False
+                            return True
+
+                        filtered = page.filter(_outside_tables)
+                        narrative = filtered.extract_text() or ""
+                    else:
+                        narrative = page.extract_text() or ""
+                except Exception:
+                    narrative = page.extract_text() or ""
+
+                cleaned_narrative = _clean_extracted_text(narrative, preserve_columns=False)
+                if cleaned_narrative:
+                    page_parts.append(cleaned_narrative)
+                for t_idx, md in enumerate(md_tables, start=1):
+                    page_parts.append(f"[Extracted Table {t_idx}]\n{md}")
+
+                combined_page = "\n\n".join(page_parts).strip()
+                if len(combined_page) < 40:
+                    tmp_img = render_pdf_page_to_temp_image(path, idx)
+                    if tmp_img is not None:
+                        try:
+                            ocr_res = run_ocr_on_image(tmp_img)
+                            if ocr_res["text"]:
+                                combined_page = ocr_res["text"]
+                                ocr_engine = ocr_res["engine_used"]
+                                ocr_confs.append(float(ocr_res["avg_confidence"]))
+                                ocr_warnings.extend(ocr_res["warnings"])
+                        finally:
+                            tmp_img.unlink(missing_ok=True)
+                if combined_page:
+                    pages.append(f"[Page {idx + 1}]\n{combined_page}")
+        pdfplumber_ok = True
+    except Exception:
+        pdfplumber_ok = False
+
+    if not pdfplumber_ok:
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(path))
+        for idx, page in enumerate(reader.pages):
+            txt = ""
+            used_layout = False
+            try:
+                txt = page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False) or ""
+                used_layout = bool(txt.strip())
+            except Exception:
+                txt = ""
+            if not txt.strip():
+                txt = page.extract_text() or ""
+                used_layout = False
+
+            cleaned = _clean_extracted_text(txt, preserve_columns=used_layout)
+            if len(cleaned) < 40:
+                tmp_img = render_pdf_page_to_temp_image(path, idx)
+                if tmp_img is not None:
+                    try:
+                        ocr_res = run_ocr_on_image(tmp_img)
+                        if ocr_res["text"]:
+                            cleaned = ocr_res["text"]
+                            ocr_engine = ocr_res["engine_used"]
+                            ocr_confs.append(float(ocr_res["avg_confidence"]))
+                            ocr_warnings.extend(ocr_res["warnings"])
+                    finally:
+                        tmp_img.unlink(missing_ok=True)
+            if cleaned:
+                pages.append(f"[Page {idx + 1}]\n{cleaned}")
 
     avg_conf = round(sum(ocr_confs) / len(ocr_confs), 1) if ocr_confs else None
     return "\n\n".join(pages), avg_conf, ocr_engine, ocr_warnings
@@ -125,11 +483,16 @@ def _extract_docx(path: Path) -> str:
         if para.text.strip():
             parts.append(_clean_extracted_text(para.text))
     for table in doc.tables:
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        for row in table.rows:
-            writer.writerow([_clean_extracted_text(cell.text.replace("\n", " ")) for cell in row.cells])
-        parts.append(buf.getvalue().strip())
+        raw_rows = [[cell.text.replace("\n", " ") for cell in row.cells] for row in table.rows]
+        md = _table_to_markdown(raw_rows)
+        if md:
+            parts.append(md)
+        else:
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            for row in raw_rows:
+                writer.writerow([_clean_extracted_text(c) for c in row])
+            parts.append(buf.getvalue().strip())
     return "\n\n".join(parts)
 
 

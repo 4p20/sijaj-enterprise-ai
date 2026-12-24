@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import psutil
@@ -31,6 +32,22 @@ class OffloadPlan:
     ngl: int
     ctx: int
     threads: int
+
+
+@dataclass
+class AccelerationPlan:
+    enabled: bool = False
+    spec_type: str = ""
+    draft_model_path: str = ""
+    draft_model_name: str = ""
+    draft_n_max: int = 0
+    draft_p_min: float = 0.0
+    disable_draft_backend_sampling: bool = False
+    kv_cache_type: str = "f16"
+    parallel_slots: int = 2
+    ubatch_size: int = 1024
+    cache_reuse: int = 256
+    kv_unified: bool = True
 
 
 def get_lan_ip(gateway_host: str | None = None) -> str:
@@ -237,6 +254,221 @@ def calculate_offload_plan(
         ctx = 2048
 
     return OffloadPlan(ngl=ngl, ctx=ctx, threads=threads)
+
+
+_SKIP_DRAFT_TARGET_MARKERS = ("dspark", "eagle", "0.5b", "0.6b", "mmproj", "-vl-", "_vl_", "vl-")
+
+
+def find_speculative_draft(
+    model_path: Path,
+    search_dirs: list[Path],
+    *,
+    backend: BackendType,
+    usable_vram_mb: int,
+    model_size_mb: int,
+) -> tuple[str, Path, int, float] | None:
+    """
+    Match a target GGUF to a verified lightweight companion draft model inside search_dirs.
+    Never self-drafts, never cross-matches Qwen2.5/Qwen3 tokenizers, and never picks 3B drafts.
+    Parameters reflect RX 7900 XT Vulkan empirical benchmarks:
+      - Qwen3-14B + DSpark (draft-dspark, n_max=3): 61.2 -> 96.6 tok/s AR, 60.4 -> 109.1 tok/s JSON.
+      - Qwen2.5-14B + Qwen2.5-0.5B-Instruct (draft-simple, n_max=2): 60.8 -> 79.7 tok/s AR, 60.2 -> 87.9 tok/s JSON.
+    """
+    if backend == "cpu":
+        return None
+    name = model_path.name.lower()
+    if any(tok in name for tok in _SKIP_DRAFT_TARGET_MARKERS):
+        return None
+
+    candidates_spec: list[tuple[tuple[str, ...], str, int, float]] = []
+    if "qwen3" in name and "14b" in name:
+        candidates_spec = [
+            (("qwen3", "14b", "dspark"), "draft-dspark", 3, 0.0),
+            (("qwen3", "0.6b"), "draft-simple", 4, 0.0),
+        ]
+    elif ("qwen2.5" in name or "qwen2_5" in name) and any(sz in name for sz in ("14b", "32b", "7b")):
+        candidates_spec = [
+            (("qwen2.5", "0.5b", "instruct"), "draft-simple", 2, 0.0),
+        ]
+    elif "deepseek" in name and "r1" in name and "qwen" in name and any(sz in name for sz in ("14b", "32b")):
+        candidates_spec = [
+            (("deepseek", "r1", "qwen", "1.5b"), "draft-simple", 3, 0.0),
+        ]
+
+    if not candidates_spec:
+        return None
+
+    resolved_target = model_path.resolve() if model_path.exists() else model_path
+    existing_ggufs: list[Path] = []
+    for d in search_dirs:
+        if not d or not d.exists() or not d.is_dir():
+            continue
+        for entry in sorted(d.glob("*.gguf")):
+            if not entry.is_file():
+                continue
+            try:
+                if entry.resolve() == resolved_target:
+                    continue
+            except OSError:
+                continue
+            existing_ggufs.append(entry)
+
+    for tokens, spec_type, n_max, p_min in candidates_spec:
+        for cand in existing_ggufs:
+            cname = cand.name.lower()
+            if all(tok in cname for tok in tokens):
+                try:
+                    draft_size_mb = max(200, int(cand.stat().st_size // (1024 * 1024)))
+                except OSError:
+                    continue
+                if usable_vram_mb >= int((model_size_mb + draft_size_mb) * 1.15) + 2048:
+                    return spec_type, cand, n_max, p_min
+    return None
+
+
+def build_acceleration_plan(
+    model_path: Path,
+    *,
+    plan: OffloadPlan,
+    backend: BackendType,
+    vram_total_mb: int,
+    vram_free_mb: int,
+    model_size_mb: int,
+    draft_dirs: list[Path],
+    speculative_enabled: bool = True,
+) -> AccelerationPlan:
+    """
+    Build hardware-aware llama-server tuning + speculative decoding plan.
+    Keeps fast f16 KV cache on GPUs with ample headroom (e.g. 14B on 20 GB RX 7900 XT Vulkan)
+    and automatically switches to q8_0 KV cache when VRAM is tighter.
+    """
+    if backend == "cpu" or plan.ngl == 0:
+        return AccelerationPlan(
+            enabled=False,
+            kv_cache_type="f16",
+            parallel_slots=2,
+            ubatch_size=512,
+            cache_reuse=256,
+            kv_unified=True,
+        )
+
+    usable_vram_mb = max(0, (vram_free_mb or vram_total_mb) - 768)
+    hit = None
+    if speculative_enabled:
+        hit = find_speculative_draft(
+            model_path,
+            draft_dirs,
+            backend=backend,
+            usable_vram_mb=usable_vram_mb,
+            model_size_mb=model_size_mb,
+        )
+
+    draft_size_mb = 0
+    if hit is not None:
+        try:
+            draft_size_mb = int(hit[1].stat().st_size // (1024 * 1024))
+        except OSError:
+            hit = None
+
+    kv_cache_type = "f16" if usable_vram_mb >= int((model_size_mb + draft_size_mb) * 1.40) + 2048 else "q8_0"
+
+    if hit is not None:
+        spec_type, draft_path, n_max, p_min = hit
+        return AccelerationPlan(
+            enabled=True,
+            spec_type=spec_type,
+            draft_model_path=str(draft_path),
+            draft_model_name=draft_path.name,
+            draft_n_max=n_max,
+            draft_p_min=p_min,
+            disable_draft_backend_sampling=False,
+            kv_cache_type=kv_cache_type,
+            parallel_slots=2,
+            ubatch_size=1024,
+            cache_reuse=256,
+            kv_unified=True,
+        )
+
+    return AccelerationPlan(
+        enabled=False,
+        kv_cache_type=kv_cache_type,
+        parallel_slots=2,
+        ubatch_size=1024,
+        cache_reuse=256,
+        kv_unified=True,
+    )
+
+
+def build_llama_cmd_variants(
+    binary: Path,
+    model_path: Path,
+    *,
+    port: int,
+    plan: OffloadPlan,
+    accel: AccelerationPlan,
+    mmproj_path: Path | None = None,
+) -> list[tuple[list[str], bool]]:
+    """
+    Build ordered (argv, speculative_active) startup fallback variants:
+      0) Turbo Speculative + Tuned (only when accel.enabled and draft_model_path is set)
+      1) Tuned Non-Speculative (flash-attn, -np 2, --kv-unified, -ub, --cache-reuse, KV quant if tight)
+      2) Minimal Safe Fallback (base flags only)
+    """
+    base_cmd = [
+        str(binary),
+        "-m",
+        str(model_path),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "-c",
+        str(plan.ctx),
+        "-ngl",
+        str(plan.ngl),
+        "-t",
+        str(plan.threads),
+    ]
+    if mmproj_path is not None:
+        base_cmd.extend(["--mmproj", str(mmproj_path)])
+
+    tuned_args = [
+        "-fa",
+        "on",
+        "-np",
+        str(accel.parallel_slots),
+        "-ub",
+        str(accel.ubatch_size),
+        "--cache-reuse",
+        str(accel.cache_reuse),
+    ]
+    if accel.kv_unified:
+        tuned_args.append("--kv-unified")
+    if accel.kv_cache_type != "f16":
+        tuned_args.extend(["-ctk", accel.kv_cache_type, "-ctv", accel.kv_cache_type])
+    tuned_args.extend(["--reasoning-budget", "512"])
+
+    variants: list[tuple[list[str], bool]] = []
+    if accel.enabled and accel.draft_model_path:
+        spec_args = [
+            "-md",
+            accel.draft_model_path,
+            "-ngld",
+            "99",
+            "--spec-type",
+            accel.spec_type,
+            "--spec-draft-n-max",
+            str(accel.draft_n_max),
+        ]
+        if accel.draft_p_min > 0:
+            spec_args.extend(["--spec-draft-p-min", f"{accel.draft_p_min:.2f}"])
+        if accel.disable_draft_backend_sampling:
+            spec_args.append("--no-spec-draft-backend-sampling")
+        variants.append(([*base_cmd, *tuned_args, *spec_args], True))
+
+    variants.append(([*base_cmd, *tuned_args], False))
+    variants.append((base_cmd, False))
+    return variants
 
 
 def collect_hardware_snapshot(

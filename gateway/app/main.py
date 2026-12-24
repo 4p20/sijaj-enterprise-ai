@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from gateway.app import config
 from gateway.app.db import init_db
-from gateway.app.routers import admin, auth, chat, downloads, nodes, peers, telemetry
+from gateway.app.routers import admin, auth, chat, downloads, email_routes, nodes, peers, telemetry
 from gateway.app.services.local_runtime import local_runtime
 from gateway.app.services.model_cache import sync_cache_flags
 from gateway.app.services.peer_bridge import peer_client
@@ -69,6 +69,7 @@ app.include_router(auth.router)
 app.include_router(nodes.router)
 app.include_router(chat.router)
 app.include_router(admin.router)
+app.include_router(email_routes.router)
 app.include_router(downloads.router)
 app.include_router(peers.router)
 app.include_router(telemetry.router)

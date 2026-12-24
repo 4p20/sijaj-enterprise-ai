@@ -174,6 +174,7 @@ class PolicyUpdateRequest(BaseModel):
     custom_keywords: list[str] | None = None
     strict_sa_id_checksum: bool | None = None
     debug_outbound_payload: bool | None = None
+    speculative_acceleration: bool | None = None
 
 
 class DryRunRequest(BaseModel):

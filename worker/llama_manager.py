@@ -11,7 +11,7 @@ import httpx
 import psutil
 
 from worker.config import BIN_DIR, MODELS_DIR
-from worker.hardware import BackendType, calculate_offload_plan
+from worker.hardware import BackendType, build_acceleration_plan, build_llama_cmd_variants, calculate_offload_plan
 
 
 class LlamaServerManager:
@@ -32,6 +32,13 @@ class LlamaServerManager:
         self.loaded_model: str = ""
         self.last_used_at: float = 0.0
         self.active_jobs: int = 0
+        self.active_acceleration: dict[str, object] = {
+            "enabled": False,
+            "spec_type": "",
+            "draft_model": "",
+            "kv_cache": "f16",
+            "backend": "",
+        }
         self._stop_watchdog = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
 
@@ -103,6 +110,13 @@ class LlamaServerManager:
             proc = self._proc
             self._proc = None
             self.loaded_model = ""
+            self.active_acceleration = {
+                "enabled": False,
+                "spec_type": "",
+                "draft_model": "",
+                "kv_cache": "f16",
+                "backend": str(self.active_acceleration.get("backend") or ""),
+            }
         try:
             proc.terminate()
             proc.wait(timeout=5)
@@ -153,39 +167,40 @@ class LlamaServerManager:
             ram_reserve_mb=self.ram_reserve_mb,
         )
 
-        # Strictly bound to 127.0.0.1 inside the worker laptop
-        base_cmd = [
-            str(binary),
-            "-m",
-            str(model_path),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.port),
-            "-c",
-            str(plan.ctx),
-            "-ngl",
-            str(plan.ngl),
-            "-t",
-            str(plan.threads),
-        ]
         # Optional Vision mmproj attachment when running multimodal GGUFs
+        mmproj_path: Path | None = None
         mmproj_candidates = [
             MODELS_DIR / "mmproj-F16.gguf",
             MODELS_DIR / f"{model_path.stem}.mmproj.gguf",
         ]
         for mm in mmproj_candidates:
             if "vl" in model_path.name.lower() and mm.exists():
-                base_cmd.extend(["--mmproj", str(mm)])
+                mmproj_path = mm
                 break
 
+        accel = build_acceleration_plan(
+            model_path,
+            plan=plan,
+            backend=backend,
+            vram_total_mb=vram_total_mb,
+            vram_free_mb=vram_free_mb,
+            model_size_mb=model_size_mb,
+            draft_dirs=[MODELS_DIR / "drafts", MODELS_DIR],
+            speculative_enabled=True,
+        )
+        cmd_variants = build_llama_cmd_variants(
+            binary,
+            model_path,
+            port=self.port,
+            plan=plan,
+            accel=accel,
+            mmproj_path=mmproj_path,
+        )
+
         creation_flags = 0x08000000 if platform.system() == "Windows" else 0  # CREATE_NO_WINDOW
-        cmd_variants = [
-            [*base_cmd, "-fa", "on", "--reasoning-budget", "512"],
-            base_cmd,
-        ]
         last_log = ""
-        for variant_idx, cmd in enumerate(cmd_variants):
+        for variant_idx, (cmd, spec_active) in enumerate(cmd_variants):
+            is_last_variant = variant_idx == len(cmd_variants) - 1
             self._close_log_fh()
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             log_fh = self.log_path.open("wb")
@@ -203,7 +218,7 @@ class LlamaServerManager:
                 self.last_used_at = time.time()
 
             early_failed = False
-            for _ in range(4):
+            for _ in range(6):
                 await asyncio.sleep(0.5)
                 if proc.poll() is not None:
                     early_failed = True
@@ -211,7 +226,7 @@ class LlamaServerManager:
             if early_failed:
                 last_log = self._read_log_tail()
                 self.unload()
-                if variant_idx == 0:
+                if not is_last_variant:
                     continue
                 raise RuntimeError(
                     "llama-server exited prematurely during model load."
@@ -220,11 +235,15 @@ class LlamaServerManager:
 
             # Health-poll 127.0.0.1:<port>/health
             deadline = time.time() + 90.0
+            crashed_during_wait = False
             async with httpx.AsyncClient(timeout=3.0) as client:
                 while time.time() < deadline:
                     if proc.poll() is not None:
                         last_log = self._read_log_tail()
                         self.unload()
+                        if not is_last_variant:
+                            crashed_during_wait = True
+                            break
                         raise RuntimeError(
                             "llama-server exited prematurely during model load."
                             + (f" Log: {last_log}" if last_log else "")
@@ -233,13 +252,25 @@ class LlamaServerManager:
                         resp = await client.get(f"{self.base_url}/health")
                         if resp.status_code == 200:
                             self.last_used_at = time.time()
+                            self.active_acceleration = {
+                                "enabled": spec_active,
+                                "spec_type": accel.spec_type if spec_active else "",
+                                "draft_model": accel.draft_model_name if spec_active else "",
+                                "kv_cache": accel.kv_cache_type if not is_last_variant else "f16",
+                                "backend": str(backend),
+                            }
                             return safe_name
                     except Exception:
                         pass
                     await asyncio.sleep(0.5)
 
+            if crashed_during_wait:
+                continue
+
             last_log = self._read_log_tail()
             self.unload()
+            if not is_last_variant:
+                continue
             raise TimeoutError(
                 "Timed out waiting for llama-server /health to become ready."
                 + (f" Log: {last_log}" if last_log else "")
