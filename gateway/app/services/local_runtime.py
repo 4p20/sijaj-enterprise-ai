@@ -726,6 +726,7 @@ class LocalRuntimeManager:
             "model": self.loaded_model,
             "messages": messages,
             "temperature": temperature,
+            "repeat_penalty": 1.1,
             "stream": True,
         }
         try:

@@ -431,3 +431,118 @@ def test_websocket_peer_node_and_relay_room():
             ws.send_text(json.dumps({"type": "chat_done", "request_id": req["request_id"]}))
             future.result(timeout=5)
             assert "".join(collected) == "مرحبا سياج"
+
+
+def _build_minimal_financial_pdf(lines: list[str]) -> bytes:
+    """Create a real valid PDF containing multi-column financial rows readable by pypdf."""
+    def _pdf_escape(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    ops = ["BT", "/F1 10 Tf"]
+    y = 760
+    for row in lines:
+        ops.append(f"1 0 0 1 40 {y} Tm ({_pdf_escape(row)}) Tj")
+        y -= 16
+    ops.append("ET")
+    stream_bytes = "\n".join(ops).encode("latin-1")
+
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n",
+        f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"\nendstream\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def test_financial_pdf_extraction_and_attached_document_injection():
+    from gateway.app.routers.chat import build_direct_cloud_system_prompt, build_local_system_prompt
+    from gateway.app.services.doc_parser import EphemeralAttachment, extract_text_from_file, format_attached_documents
+    from gateway.app.services.linear_scaler import build_masked_cloud_system_prompt
+
+    rows = [
+        "Branch       Revenue_SAR   COGS_SAR    OpEx_SAR   Payroll_SAR   Quantity_Units",
+        "Riyadh       3,250,000     1,410,000   385,000    620,000       940",
+        "Jeddah       2,890,000     1,260,000   315,000    540,000       810",
+        "Dammam       1,940,000       830,000   225,000    390,000       530",
+        "Yanbu        1,120,000       495,000   140,000    215,000       290",
+    ]
+    pdf_bytes = _build_minimal_financial_pdf(rows)
+    pdf_path = _TMP_DIR / "financial_report.pdf"
+    pdf_path.write_bytes(pdf_bytes)
+
+    extracted = extract_text_from_file(pdf_path, ".pdf")
+    # Every COGS, OpEx, Payroll, Revenue, and Unit figure must survive intact
+    for expected in [
+        "COGS_SAR",
+        "OpEx_SAR",
+        "Payroll_SAR",
+        "1,410,000",
+        "385,000",
+        "620,000",
+        "1,260,000",
+        "315,000",
+        "540,000",
+        "830,000",
+        "225,000",
+        "390,000",
+        "495,000",
+        "140,000",
+        "215,000",
+    ]:
+        assert expected in extracted, f"Missing '{expected}' in extracted PDF text:\n{extracted}"
+
+    att = EphemeralAttachment(
+        id="att-1",
+        user_id="u-1",
+        filename="financial_report.pdf",
+        size_bytes=len(pdf_bytes),
+        extracted_text=extracted,
+        extracted_chars=len(extracted),
+        estimated_tokens=180,
+        created_at=0.0,
+    )
+    wrapped = format_attached_documents([att])
+    assert '<ATTACHED_DOCUMENT filename="financial_report.pdf"' in wrapped
+    assert "</ATTACHED_DOCUMENT>" in wrapped
+    assert "1,410,000" in wrapped and "385,000" in wrapped and "620,000" in wrapped
+
+    # Verify all 3 system prompts forbid refusing uploaded files
+    for sp in (
+        build_local_system_prompt(),
+        build_direct_cloud_system_prompt(),
+        build_masked_cloud_system_prompt(True),
+    ):
+        assert "<ATTACHED_DOCUMENT" in sp
+        assert "NEVER" in sp and "uploaded files" in sp
+
+    # End-to-end upload API check returns extracted_chars + estimated_tokens
+    with TestClient(app) as client:
+        setup = client.post(
+            "/api/v1/auth/setup",
+            json={"username": "pdfadmin", "display_name": "PDF Admin", "password": "StrongPassword123!"},
+        )
+        assert setup.status_code == 201
+        hdr = {"Authorization": f"Bearer {setup.json()['access_token']}"}
+        up = client.post(
+            "/api/v1/chat/upload",
+            headers=hdr,
+            files={"file": ("financial_report.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert up.status_code == 200
+        body = up.json()
+        assert body["extracted_chars"] > 100
+        assert body["estimated_tokens"] > 20

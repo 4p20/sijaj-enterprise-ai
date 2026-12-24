@@ -41,9 +41,13 @@ export interface ChatMessage {
   route_path?: string;
   node_id?: string;
   node_name?: string;
+  provider_name?: string;
   model_used?: string;
   redaction_summary?: Record<string, number>;
   scaling_applied?: boolean;
+  extracted_chars?: number;
+  extracted_tokens?: number;
+  attached_files?: number;
   ttft_ms?: number;
   tokens_per_sec?: number;
   prompt_tokens?: number;

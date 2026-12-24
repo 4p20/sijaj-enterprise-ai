@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +24,7 @@ class EphemeralAttachment:
     filename: str
     size_bytes: int
     extracted_text: str
+    extracted_chars: int
     estimated_tokens: int
     created_at: float
 
@@ -37,15 +40,55 @@ def _prune_expired() -> None:
         _ATTACHMENT_STORE.pop(aid, None)
 
 
+def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> str:
+    """Normalize PDF Unicode/Arabic Presentation Forms and clean multi-column spacing."""
+    if not raw_text:
+        return ""
+    # NFKC converts Arabic Presentation Forms (FB50-FDFF / FE70-FEFF) to clean standard Arabic
+    text = unicodedata.normalize("NFKC", raw_text)
+    # Remove null bytes and non-printable control chars except \n and \t
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    cleaned_lines: list[str] = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            cleaned_lines.append("")
+            continue
+        if preserve_columns:
+            # Preserve horizontal multi-column alignment from PDF layout mode cleanly
+            stripped = re.sub(r"[ \t]{3,}", " | ", stripped)
+            stripped = re.sub(r"[ \t]{2}", " ", stripped)
+        else:
+            stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+        cleaned_lines.append(stripped)
+
+    joined = "\n".join(cleaned_lines)
+    joined = re.sub(r"\n{3,}", "\n\n", joined)
+    return joined.strip()
+
+
 def _extract_pdf(path: Path) -> str:
     from pypdf import PdfReader
 
     reader = PdfReader(str(path))
-    pages = []
-    for page in reader.pages:
-        txt = page.extract_text() or ""
-        if txt.strip():
-            pages.append(txt)
+    pages: list[str] = []
+    for idx, page in enumerate(reader.pages, start=1):
+        txt = ""
+        used_layout = False
+        try:
+            txt = page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False) or ""
+            used_layout = bool(txt.strip())
+        except Exception:
+            txt = ""
+        if not txt.strip():
+            txt = page.extract_text() or ""
+            used_layout = False
+
+        cleaned = _clean_extracted_text(txt, preserve_columns=used_layout)
+        if cleaned:
+            pages.append(f"[Page {idx}]\n{cleaned}")
     return "\n\n".join(pages)
 
 
@@ -56,12 +99,12 @@ def _extract_docx(path: Path) -> str:
     parts: list[str] = []
     for para in doc.paragraphs:
         if para.text.strip():
-            parts.append(para.text)
+            parts.append(_clean_extracted_text(para.text))
     for table in doc.tables:
         buf = io.StringIO()
         writer = csv.writer(buf)
         for row in table.rows:
-            writer.writerow([cell.text.strip().replace("\n", " ") for cell in row.cells])
+            writer.writerow([_clean_extracted_text(cell.text.replace("\n", " ")) for cell in row.cells])
         parts.append(buf.getvalue().strip())
     return "\n\n".join(parts)
 
@@ -91,7 +134,7 @@ def _extract_xlsx(path: Path) -> str:
 def extract_text_from_file(path: Path, ext: str) -> str:
     ext = ext.lower()
     if ext in (".txt", ".md", ".csv"):
-        return path.read_text(encoding="utf-8", errors="replace")
+        return _clean_extracted_text(path.read_text(encoding="utf-8", errors="replace"))
     if ext == ".pdf":
         return _extract_pdf(path)
     if ext == ".docx":
@@ -99,6 +142,20 @@ def extract_text_from_file(path: Path, ext: str) -> str:
     if ext == ".xlsx":
         return _extract_xlsx(path)
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported file type: {ext}")
+
+
+def format_attached_documents(attachments: list[EphemeralAttachment]) -> str:
+    """Wrap extracted document content in explicit XML tags so LLMs always read the attached text."""
+    blocks: list[str] = []
+    for att in attachments:
+        safe_name = att.filename.replace('"', "'")
+        body = att.extracted_text.strip() or "[No extractable text found in document]"
+        blocks.append(
+            f'<ATTACHED_DOCUMENT filename="{safe_name}" chars="{att.extracted_chars}" tokens="{att.estimated_tokens}">\n'
+            f"{body}\n"
+            f"</ATTACHED_DOCUMENT>"
+        )
+    return "\n\n".join(blocks)
 
 
 async def parse_and_stage_upload(upload: UploadFile, user_id: str) -> EphemeralAttachment:
@@ -143,6 +200,7 @@ async def parse_and_stage_upload(upload: UploadFile, user_id: str) -> EphemeralA
         filename=filename,
         size_bytes=len(raw),
         extracted_text=extracted,
+        extracted_chars=len(extracted),
         estimated_tokens=estimate_tokens(extracted),
         created_at=time.time(),
     )

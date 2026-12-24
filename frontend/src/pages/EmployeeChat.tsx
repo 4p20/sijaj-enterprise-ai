@@ -40,44 +40,110 @@ import { formatBytes, routeSignalStyle } from "../lib/utils";
 const RedactionReceipt: React.FC<{
   summary: Record<string, number>;
   routePath?: string;
+  modelUsed?: string;
+  nodeName?: string;
+  providerName?: string;
   scalingApplied?: boolean;
-}> = ({ summary, routePath, scalingApplied }) => {
+  extractedChars?: number;
+  extractedTokens?: number;
+  attachedFiles?: number;
+  promptTokens?: number;
+}> = ({
+  summary,
+  routePath,
+  modelUsed,
+  nodeName,
+  providerName,
+  scalingApplied,
+  extractedChars,
+  extractedTokens,
+  attachedFiles,
+  promptTokens,
+}) => {
   const { t } = useApp();
   const [open, setOpen] = useState(false);
   const entries = Object.entries(summary || {}).filter(([, v]) => v > 0);
-  if (entries.length === 0 && routePath !== "MASKED_CLOUD_PROXY") return null;
+  const hasDoc = Boolean((extractedChars && extractedChars > 0) || (attachedFiles && attachedFiles > 0));
+  if (!routePath && entries.length === 0 && !hasDoc) return null;
 
   const total = entries.reduce((acc, [, v]) => acc + v, 0);
+  const sig = routeSignalStyle(routePath);
+  const targetLabel = providerName || nodeName || "";
+
   return (
     <div className="mt-2.5 border border-subtle rounded-md bg-surface overflow-hidden">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="w-full px-3 py-1.5 flex items-center justify-between text-[11px] font-mono text-txtsecondary hover:bg-elevated"
+        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-mono text-txtsecondary hover:bg-elevated flex-wrap"
       >
-        <span className="inline-flex items-center gap-2">
-          <Shield size={12} strokeWidth={1.5} className="text-[#F59E0B]" />
+        <span className="inline-flex items-center gap-2 flex-wrap">
+          <Shield size={12} strokeWidth={1.5} className={routePath === "MASKED_CLOUD_PROXY" ? "text-[#F59E0B]" : "text-[#10B981]"} />
           <span>{t("redactionReceipt")}</span>
-          <span className="text-[#10B981] bg-[rgba(16,185,129,0.10)] border border-[#10B981]/30 px-1.5 py-0.2 rounded text-[10px]">
-            {t("zeroRawLeaks")}
-          </span>
+          {routePath && (
+            <span className={`px-1.5 py-0.2 rounded border text-[10px] ${sig.badge}`}>
+              {routePath}
+            </span>
+          )}
+          {modelUsed && (
+            <span className="px-1.5 py-0.2 rounded bg-elevated border border-subtle text-[10px] text-txtprimary max-w-[190px] truncate">
+              {modelUsed}
+            </span>
+          )}
+          {hasDoc && (
+            <span className="px-1.5 py-0.2 rounded bg-elevated border border-subtle text-[10px] text-txtsecondary tabular-nums">
+              DOC: {(extractedChars || 0).toLocaleString()} chars · {extractedTokens || 0} tok
+            </span>
+          )}
+          {(entries.length > 0 || routePath === "MASKED_CLOUD_PROXY") && (
+            <span className="text-[#10B981] bg-[rgba(16,185,129,0.10)] border border-[#10B981]/30 px-1.5 py-0.2 rounded text-[10px]">
+              {t("zeroRawLeaks")}
+            </span>
+          )}
         </span>
-        <span className="inline-flex items-center gap-1.5 text-txtmuted tabular-nums">
-          <span>{total} tokens</span>
+        <span className="inline-flex items-center gap-1.5 text-txtmuted tabular-nums shrink-0">
+          <span>{total > 0 ? `${total} redacted` : `${promptTokens || 0} tok`}</span>
           {open ? <ChevronDown size={13} strokeWidth={1.5} /> : <ChevronRight size={13} strokeWidth={1.5} />}
         </span>
       </button>
       {open && (
-        <div className="px-3 py-2 border-t border-subtle flex flex-wrap gap-1.5 font-mono text-[11px] tabular-nums">
-          {entries.map(([cat, count]) => (
-            <span key={cat} className="px-2 py-0.5 rounded bg-elevated border border-subtle text-txtprimary">
-              {cat}: {count}
+        <div className="px-3 py-2 border-t border-subtle space-y-2 font-mono text-[11px] tabular-nums">
+          <div className="flex flex-wrap gap-1.5">
+            {routePath && (
+              <span className="px-2 py-0.5 rounded bg-inputbg border border-subtle text-txtsecondary">
+                ROUTE: <span className="text-txtprimary">{routePath}</span>
+              </span>
+            )}
+            {modelUsed && (
+              <span className="px-2 py-0.5 rounded bg-inputbg border border-subtle text-txtsecondary">
+                MODEL: <span className="text-txtprimary">{modelUsed}</span>
+              </span>
+            )}
+            {targetLabel && (
+              <span className="px-2 py-0.5 rounded bg-inputbg border border-subtle text-txtsecondary">
+                ENGINE: <span className="text-txtprimary">{targetLabel}</span>
+              </span>
+            )}
+            <span className="px-2 py-0.5 rounded bg-inputbg border border-subtle text-txtsecondary">
+              DOC_EXTRACTED:{" "}
+              <span className="text-txtprimary">
+                {(extractedChars || 0).toLocaleString()} chars / {extractedTokens || 0} tok ({attachedFiles || 0} file)
+              </span>
             </span>
-          ))}
-          {scalingApplied && (
-            <span className="px-2 py-0.5 rounded border border-[#F59E0B]/30 bg-[rgba(245,158,11,0.10)] text-[#F59E0B]">
-              LINEAR_SCALE: ACTIVE
-            </span>
+          </div>
+          {(entries.length > 0 || scalingApplied) && (
+            <div className="flex flex-wrap gap-1.5">
+              {entries.map(([cat, count]) => (
+                <span key={cat} className="px-2 py-0.5 rounded bg-elevated border border-subtle text-txtprimary">
+                  {cat}: {count}
+                </span>
+              ))}
+              {scalingApplied && (
+                <span className="px-2 py-0.5 rounded border border-[#F59E0B]/30 bg-[rgba(245,158,11,0.10)] text-[#F59E0B]">
+                  LINEAR_SCALE: ACTIVE
+                </span>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -335,6 +401,10 @@ export const EmployeeChat: React.FC = () => {
                       ...m,
                       route_path: rp,
                       redaction_summary: (meta.pii_counts as Record<string, number>) || m.redaction_summary,
+                      extracted_chars: Number(meta.extracted_chars || 0),
+                      extracted_tokens: Number(meta.extracted_tokens || 0),
+                      attached_files: Number(meta.attached_files || 0),
+                      prompt_tokens: Number(meta.estimated_tokens || 0),
                     }
                   : m
               )
@@ -375,9 +445,14 @@ export const EmployeeChat: React.FC = () => {
                       id: String(done.message_id || tempAsstId),
                       route_path: String(done.route_path || m.route_path || ""),
                       node_name: String(done.node_name || m.node_name || ""),
+                      provider_name: String(done.provider_name || m.provider_name || ""),
                       model_used: String(done.model_used || m.model_used || ""),
                       redaction_summary: (done.redaction_summary as Record<string, number>) || m.redaction_summary,
                       scaling_applied: Boolean(done.scaling_applied),
+                      extracted_chars: Number(done.extracted_chars ?? m.extracted_chars ?? 0),
+                      extracted_tokens: Number(done.extracted_tokens ?? m.extracted_tokens ?? 0),
+                      attached_files: Number(done.attached_files ?? m.attached_files ?? 0),
+                      prompt_tokens: Number(done.prompt_tokens ?? m.prompt_tokens ?? 0),
                       ttft_ms: ttft,
                       tokens_per_sec: tps,
                     }
@@ -694,11 +769,18 @@ export const EmployeeChat: React.FC = () => {
                         <p className="text-sm whitespace-pre-wrap leading-relaxed text-txtprimary">{msg.content}</p>
                       )}
 
-                      {msg.role === "assistant" && msg.redaction_summary && (
+                      {msg.role === "assistant" && (
                         <RedactionReceipt
-                          summary={msg.redaction_summary}
+                          summary={msg.redaction_summary || {}}
                           routePath={msg.route_path}
+                          modelUsed={msg.model_used}
+                          nodeName={msg.node_name}
+                          providerName={msg.provider_name}
                           scalingApplied={msg.scaling_applied}
+                          extractedChars={msg.extracted_chars}
+                          extractedTokens={msg.extracted_tokens}
+                          attachedFiles={msg.attached_files}
+                          promptTokens={msg.prompt_tokens}
                         />
                       )}
                     </div>

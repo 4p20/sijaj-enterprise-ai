@@ -18,7 +18,11 @@ from gateway.app.models_schema import (
 from gateway.app.security import decrypt_secret, get_current_user
 from gateway.app.services.audit import log_audit_event
 from gateway.app.services.cloud_client import stream_cloud_completion
-from gateway.app.services.doc_parser import get_user_attachments, parse_and_stage_upload
+from gateway.app.services.doc_parser import (
+    format_attached_documents,
+    get_user_attachments,
+    parse_and_stage_upload,
+)
 from gateway.app.services.linear_scaler import build_masked_cloud_system_prompt
 from gateway.app.services.pii_engine import LeakDetectedError, RedactionVault
 from gateway.app.services.privacy_router import (
@@ -31,6 +35,30 @@ from gateway.app.services.scheduler import scheduler, stream_worker_completion
 from gateway.app.services.stream_rehydrator import StreamRehydrator
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
+
+ATTACHED_DOC_SYSTEM_RULES = (
+    "ATTACHED DOCUMENT RULES (MANDATORY):\n"
+    "- Any uploaded file has ALREADY been extracted into text and is provided directly inside "
+    '<ATTACHED_DOCUMENT filename="...">...</ATTACHED_DOCUMENT> tags in the user message.\n'
+    "- NEVER say 'I cannot open uploaded files' or claim you cannot access the attachment.\n"
+    "- Read ALL rows, columns, and numbers (including Revenue, COGS, Operating Expense / OpEx, Payroll, "
+    "and Quantity_Units) strictly from inside <ATTACHED_DOCUMENT>. NEVER invent, assume, or hallucinate data.\n"
+    "- Respond clearly in natural, accurate Arabic or English matching the user's language."
+)
+
+
+def build_local_system_prompt() -> str:
+    return (
+        "You are SIYAJ Air-Gapped Local Enterprise AI Analyst.\n"
+        + ATTACHED_DOC_SYSTEM_RULES
+    )
+
+
+def build_direct_cloud_system_prompt() -> str:
+    return (
+        "You are SIYAJ Enterprise AI Analyst.\n"
+        + ATTACHED_DOC_SYSTEM_RULES
+    )
 
 
 def _sse_event(event: str, data: dict[str, Any]) -> str:
@@ -120,9 +148,19 @@ def list_messages(conv_id: str, user: dict[str, Any] = Depends(get_current_user)
     for row in rows:
         item = dict(row)
         try:
-            item["attachments"] = json.loads(item.get("attachments_json") or "[]")
+            parsed_att = json.loads(item.get("attachments_json") or "[]")
         except json.JSONDecodeError:
+            parsed_att = []
+        if item["role"] == "assistant" and isinstance(parsed_att, dict):
             item["attachments"] = []
+            item["extracted_chars"] = int(parsed_att.get("extracted_chars") or 0)
+            item["extracted_tokens"] = int(parsed_att.get("extracted_tokens") or 0)
+            item["attached_files"] = int(parsed_att.get("attached_files") or 0)
+            item["node_name"] = str(parsed_att.get("node_name") or "")
+            item["provider_name"] = str(parsed_att.get("provider_name") or "")
+            item["scaling_applied"] = bool(parsed_att.get("scaling_applied", False))
+        else:
+            item["attachments"] = parsed_att if isinstance(parsed_att, list) else []
         try:
             item["redaction_summary"] = json.loads(item.get("redaction_summary_json") or "{}")
         except json.JSONDecodeError:
@@ -144,6 +182,7 @@ async def upload_document(
         "attachment_id": att.id,
         "filename": att.filename,
         "size_bytes": att.size_bytes,
+        "extracted_chars": att.extracted_chars,
         "estimated_tokens": att.estimated_tokens,
         "is_sensitive": is_sensitive,
         "pii_counts": pii_counts,
@@ -158,8 +197,8 @@ def preview_route(
 ) -> RouteDecision:
     attachments = get_user_attachments(payload.attachment_ids, user["id"], consume=False)
     combined = payload.content
-    for att in attachments:
-        combined += f"\n\n[Document: {att.filename}]\n{att.extracted_text}"
+    if attachments:
+        combined = f"{payload.content}\n\n{format_attached_documents(attachments)}"
 
     with db_session() as conn:
         policies = load_all_policies(conn)
@@ -195,14 +234,27 @@ async def send_chat_message(
 
     attachments = get_user_attachments(payload.attachment_ids, user["id"], consume=True)
     att_meta = [
-        {"id": a.id, "filename": a.filename, "size_bytes": a.size_bytes, "tokens": a.estimated_tokens}
+        {
+            "id": a.id,
+            "filename": a.filename,
+            "size_bytes": a.size_bytes,
+            "chars": a.extracted_chars,
+            "tokens": a.estimated_tokens,
+        }
         for a in attachments
     ]
+    extracted_chars_total = sum(a.extracted_chars for a in attachments)
+    extracted_tokens_total = sum(a.estimated_tokens for a in attachments)
+    attached_files_count = len(attachments)
 
     full_user_input = payload.content
     if attachments:
-        doc_blocks = [f"--- Attached File: {a.filename} ---\n{a.extracted_text}" for a in attachments]
-        full_user_input = f"{payload.content}\n\n" + "\n\n".join(doc_blocks)
+        doc_xml = format_attached_documents(attachments)
+        full_user_input = (
+            f"{payload.content}\n\n"
+            f"The uploaded document content has already been extracted below. Read and compute directly from it:\n\n"
+            f"{doc_xml}"
+        )
 
     provider = _get_default_cloud_provider(payload.provider_id)
     online_nodes = scheduler.count_online_nodes()
@@ -276,6 +328,9 @@ async def send_chat_message(
                     "pii_counts": decision.pii_counts,
                     "scaling_needed": decision.scaling_needed,
                     "estimated_tokens": decision.estimated_tokens,
+                    "extracted_chars": extracted_chars_total,
+                    "extracted_tokens": extracted_tokens_total,
+                    "attached_files": attached_files_count,
                 },
             )
 
@@ -346,7 +401,7 @@ async def send_chat_message(
                 cloud_payload = [
                     {
                         "role": "system",
-                        "content": "You are SIYAJ Enterprise AI Assistant. Respond accurately and concisely in the user's language.",
+                        "content": build_direct_cloud_system_prompt(),
                     },
                     *history[-12:],
                     {"role": "user", "content": full_user_input},
@@ -361,7 +416,7 @@ async def send_chat_message(
                 local_messages = [
                     {
                         "role": "system",
-                        "content": "You are SIYAJ Air-Gapped Local Enterprise AI. Respond accurately in the user's language.",
+                        "content": build_local_system_prompt(),
                     },
                     *history[-10:],
                     {"role": "user", "content": full_user_input},
@@ -467,19 +522,28 @@ async def send_chat_message(
             tps = round(comp_tokens / gen_window, 2) if comp_tokens > 0 else 0.0
 
             asst_msg_id = str(uuid.uuid4())
+            receipt_meta = {
+                "extracted_chars": extracted_chars_total,
+                "extracted_tokens": extracted_tokens_total,
+                "attached_files": attached_files_count,
+                "node_name": used_node_name,
+                "provider_name": provider_name,
+                "scaling_applied": scaling_applied,
+            }
             with db_session() as conn:
                 conn.execute(
                     """
                     INSERT INTO messages (
-                        id, conversation_id, role, content, route_path, node_id, model_used,
+                        id, conversation_id, role, content, attachments_json, route_path, node_id, model_used,
                         redaction_summary_json, ttft_ms, tokens_per_sec, prompt_tokens,
                         completion_tokens, created_at
-                    ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         asst_msg_id,
                         payload.conversation_id,
                         final_text,
+                        json.dumps(receipt_meta, ensure_ascii=False),
                         route_path,
                         used_node_id,
                         used_model,
@@ -509,7 +573,7 @@ async def send_chat_message(
                 latency_ms=int(total_elapsed * 1000),
                 tokens_per_sec=tps,
                 status=status_str,
-                detail_safe=detail_safe,
+                detail_safe=f"{detail_safe} | model={used_model} | doc_chars={extracted_chars_total} | doc_tok={extracted_tokens_total}",
             )
 
             yield _sse_event(
@@ -523,6 +587,9 @@ async def send_chat_message(
                     "provider_name": provider_name,
                     "redaction_summary": redaction_counts,
                     "scaling_applied": scaling_applied,
+                    "extracted_chars": extracted_chars_total,
+                    "extracted_tokens": extracted_tokens_total,
+                    "attached_files": attached_files_count,
                     "ttft_ms": ttft_ms,
                     "tokens_per_sec": tps,
                     "prompt_tokens": decision.estimated_tokens,

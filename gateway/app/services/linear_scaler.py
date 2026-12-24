@@ -284,6 +284,12 @@ def scale_financial_payload(
 def build_masked_cloud_system_prompt(scaling_applied: bool) -> str:
     base = (
         "You are an enterprise AI analyst operating behind the SIYAJ Privacy Proxy.\n"
+        "ATTACHED DOCUMENT RULES (MANDATORY):\n"
+        "- Any uploaded file has ALREADY been extracted into text and is provided directly inside "
+        "<ATTACHED_DOCUMENT filename=\"...\">...</ATTACHED_DOCUMENT> tags in the user message.\n"
+        "- NEVER say you cannot open, read, or access uploaded files.\n"
+        "- Use ONLY the exact numbers, rows, costs (COGS, Operating Expense/OpEx, Payroll), revenues, "
+        "and units found inside <ATTACHED_DOCUMENT>. NEVER invent or assume placeholder numbers.\n"
         "STRICT TOKEN RULES:\n"
         "1. Preserve every redacted entity placeholder such as [ORG_1], [ID_1], [IBAN_1], [VAT_1], [CR_1], "
         "[PHONE_1], [EMAIL_1], [TERM_1] EXACTLY verbatim whenever referencing those entities. Never modify, "
@@ -298,5 +304,5 @@ def build_masked_cloud_system_prompt(scaling_applied: bool) -> str:
             "Wrap EVERY monetary figure you output in [AMT:exact_number] (e.g. [AMT:123456.78]).\n"
             "5. NEVER wrap percentages (e.g. 24.5%), years (e.g. 2025), ratios, or unit counts in [AMT:...].\n"
         )
-    base += "Respond clearly in the user's language (Arabic or English)."
+    base += "Respond clearly in clean, natural Arabic or English matching the user's language."
     return base
