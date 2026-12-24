@@ -26,7 +26,7 @@ from gateway.app.security import (
     require_admin,
 )
 from gateway.app.services.audit import export_audit_csv, log_audit_event, query_audit_logs
-from gateway.app.services.cloud_client import test_provider_connection
+from gateway.app.services.cloud_client import test_provider_connection, validate_provider_url
 from gateway.app.services.doc_parser import parse_and_stage_upload
 from gateway.app.services.domain_tools import dispatch_tool
 from gateway.app.services.local_runtime import local_runtime
@@ -240,6 +240,11 @@ def create_provider(
     payload: ProviderCreateRequest,
     admin: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
+    try:
+        clean_url = validate_provider_url(payload.base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     pid = str(uuid.uuid4())
     enc_key = encrypt_secret(payload.api_key.strip())
     hint = mask_api_key_hint(payload.api_key)
@@ -259,7 +264,7 @@ def create_provider(
                 pid,
                 payload.name.strip(),
                 payload.provider_type,
-                payload.base_url.strip(),
+                clean_url,
                 payload.model_name.strip(),
                 enc_key,
                 hint,
@@ -288,6 +293,13 @@ def update_provider(
     payload: ProviderUpdateRequest,
     admin: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
+    clean_url_override: str | None = None
+    if payload.base_url is not None:
+        try:
+            clean_url_override = validate_provider_url(payload.base_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     with db_session() as conn:
         row = conn.execute("SELECT * FROM providers WHERE id = ?", (provider_id,)).fetchone()
         if not row:
@@ -308,7 +320,7 @@ def update_provider(
             (
                 payload.name.strip() if payload.name is not None else row["name"],
                 payload.provider_type if payload.provider_type is not None else row["provider_type"],
-                payload.base_url.strip() if payload.base_url is not None else row["base_url"],
+                clean_url_override if clean_url_override is not None else row["base_url"],
                 payload.model_name.strip() if payload.model_name is not None else row["model_name"],
                 enc_key,
                 hint,

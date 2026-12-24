@@ -58,6 +58,8 @@ export interface ChatMessage {
   verified_tools?: string[];
   rag_sources?: string[];
   ocr_confidence?: number | null;
+  masked_preview?: string;
+  error_message?: string;
   ttft_ms?: number;
   tokens_per_sec?: number;
   prompt_tokens?: number;
@@ -293,6 +295,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
 
 export interface StreamHandlers {
   onMeta?: (data: Record<string, unknown>) => void;
+  onStatus?: (data: { stage: string; message: string }) => void;
   onNode?: (data: Record<string, unknown>) => void;
   onQueue?: (data: { queue_position: number }) => void;
   onDelta?: (text: string) => void;
@@ -327,7 +330,25 @@ export async function streamChatMessage(
   });
 
   if (!resp.ok || !resp.body) {
-    throw new Error(`Stream request failed (${resp.status})`);
+    let message = `Stream request failed (${resp.status})`;
+    try {
+      const text = await resp.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.detail) {
+            message = typeof parsed.detail === "string" ? parsed.detail : JSON.stringify(parsed.detail);
+          } else {
+            message = text.slice(0, 260);
+          }
+        } catch {
+          message = text.slice(0, 260);
+        }
+      }
+    } catch {
+      // ignore body parse failure
+    }
+    throw new Error(message);
   }
 
   const reader = resp.body.getReader();
@@ -336,18 +357,20 @@ export async function streamChatMessage(
 
   const processBlock = (block: string) => {
     let eventName = "message";
-    let dataStr = "";
+    const dataLines: string[] = [];
     for (const line of block.split("\n")) {
       if (line.startsWith("event:")) {
         eventName = line.slice(6).trim();
       } else if (line.startsWith("data:")) {
-        dataStr += line.slice(5).trim();
+        dataLines.push(line.slice(5).trimStart());
       }
     }
+    const dataStr = dataLines.join("\n").trim();
     if (!dataStr) return;
     try {
       const parsed = JSON.parse(dataStr);
       if (eventName === "meta") handlers.onMeta?.(parsed);
+      else if (eventName === "status") handlers.onStatus?.(parsed);
       else if (eventName === "node") handlers.onNode?.(parsed);
       else if (eventName === "queue") handlers.onQueue?.(parsed);
       else if (eventName === "delta") handlers.onDelta?.(parsed.text || "");
@@ -361,7 +384,7 @@ export async function streamChatMessage(
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
     let idx: number;
     while ((idx = buffer.indexOf("\n\n")) !== -1) {
       const frame = buffer.slice(0, idx).trim();
@@ -369,6 +392,8 @@ export async function streamChatMessage(
       if (frame) processBlock(frame);
     }
   }
+  const tail = decoder.decode();
+  if (tail) buffer += tail.replace(/\r\n/g, "\n");
   if (buffer.trim()) {
     processBlock(buffer.trim());
   }

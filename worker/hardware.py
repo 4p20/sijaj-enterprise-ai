@@ -227,9 +227,11 @@ def calculate_offload_plan(
         ngl = max(0, min(total_layers, math.floor(total_layers * ratio)))
 
     total_usable = usable_ram + usable_vram
-    if total_usable >= 14000:
+    if total_usable >= 18000:
+        ctx = 16384
+    elif total_usable >= 10000:
         ctx = 8192
-    elif total_usable >= 7000:
+    elif total_usable >= 5000:
         ctx = 4096
     else:
         ctx = 2048

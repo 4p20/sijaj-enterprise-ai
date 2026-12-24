@@ -94,7 +94,7 @@ def _valid_saudi_id_checksum(id_str: str) -> bool:
 
 
 # Existing token placeholder detector to avoid nested masking
-_EXISTING_TAG_RE = re.compile(r"\[(?:ID|IBAN|VAT|CR|PHONE|EMAIL|ORG|TERM)_\d+\]|\[AMT:[^\]]+\]")
+_EXISTING_TAG_RE = re.compile(r"\[(?:ID|IBAN|VAT|CR|PHONE|EMAIL|ORG|TERM|PERSON)_\d+\]|\[AMT:[^\]]+\]")
 
 # 1. Saudi IBAN (SA + 22 chars, optional spaces/hyphens)
 _IBAN_RE = re.compile(r"(?<![A-Za-z0-9])SA\d{2}(?:[\s-]?[A-Za-z0-9]){20}(?![A-Za-z0-9])", re.IGNORECASE)
@@ -107,11 +107,98 @@ _PHONE_RE = re.compile(
     r"(?<!\d)(?:(?:\+|00)966[\s-]?5\d[\s-]?\d{3}[\s-]?\d{4}|966[\s-]?5\d[\s-]?\d{3}[\s-]?\d{4}|05\d[\s-]?\d{3}[\s-]?\d{4}|(?:\+|00)966[\s-]?1[1-7][\s-]?\d{3}[\s-]?\d{4})(?!\d)"
 )
 
-# 4. Saudi CR (Commercial Registration — context-labeled 10 digits)
+# 4. Saudi CR (Commercial Registration — context-labeled 10 digits, optional parenthetical alias)
 _CR_CONTEXT_RE = re.compile(
-    r"((?:سجل\s*تجاري|السجل\s*التجاري|رقم\s*السجل|C\.?R\.?(?:\s*No\.?|\s*Number)?|CR\s*#?)\s*[:：\-]?\s*)(\d{10})(?!\d)",
+    r"((?:سجل\s*تجاري|السجل\s*التجاري|رقم\s*السجل(?:\s*التجاري)?|C\.?R\.?(?:\s*No\.?|\s*Number)?|CR\s*#?)(?:\s*\([^)]{1,16}\))?\s*[:：\-]?\s*)(\d{10})(?!\d)",
     re.IGNORECASE,
 )
+
+# Person name label patterns (Arabic & English)
+_PERSON_AR_LABEL_RE = re.compile(
+    r"((?:المدير\s+المالي|المدير\s+التنفيذي|مدير\s+الفرع|المدير\s+العام|المسؤول(?:\s+المالي)?|المفوض|المحاسب|الموقع|اسم\s+المسؤول|الاسم)\s*[:：\-]\s*)([\u0600-\u06FF]+(?:\s+[\u0600-\u06FF]+){1,3})"
+)
+_PERSON_AR_HONORIFIC_RE = re.compile(
+    r"((?:الأستاذ|الاستاذ|السيد|المهندس|الدكتور|أ\.|م\.|د\.)\s+)([\u0600-\u06FF]+(?:\s+[\u0600-\u06FF]+){1,3})"
+)
+_PERSON_EN_LABEL_RE = re.compile(
+    r"((?:CFO|CEO|Managing\s+Director|Finance\s+Director|Branch\s+Manager|Manager|Contact\s+Person|Authorized\s+Signatory|Prepared\s+by|Responsible)\s*[:\-]\s*)([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})"
+)
+_PERSON_AR_STOP_WORDS = {
+    "رقم", "الهوية", "الهويه", "الإقامة", "الاقامة", "الاقامه", "الجوال", "الهاتف",
+    "البريد", "فرع", "شركة", "شركه", "مؤسسة", "مؤسسه", "الرياض", "جدة", "جده",
+    "الدمام", "ينبع", "في", "على", "من", "الى", "إلى", "مع", "عن", "للتحقق",
+}
+_CR_TABLE_HEADER_RE = re.compile(r"(?:^|\b)(?:c\.?r\.?(?:\s*no\.?|\s*number)?)(?:\b|$)|سجل\s*تجاري|السجل\s*التجاري", re.IGNORECASE)
+_TEN_DIGITS_RE = re.compile(r"(?<!\d)(\d{10})(?!\d)")
+
+
+def _trim_ar_person(match_text: str) -> str:
+    words = match_text.split()
+    kept: list[str] = []
+    for w in words:
+        cleaned = re.sub(r"[،,.؛:؟!()\"']", "", w)
+        if not cleaned or cleaned in _PERSON_AR_STOP_WORDS:
+            break
+        kept.append(w)
+    if len(kept) < 2:
+        return ""
+    return " ".join(kept)
+
+
+def _redact_cr_table_columns(text: str, vault: RedactionVault) -> str:
+    """Detect 10-digit CRs inside pipe/tab/CSV table columns whose header denotes CR."""
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        sep = "|" if "|" in line else ("\t" if "\t" in line else ("," if line.count(",") >= 2 else ""))
+        if sep:
+            header_cells = [c.strip() for c in (line.strip().strip("|").split("|") if sep == "|" else line.split(sep))]
+            cr_cols = [idx for idx, h in enumerate(header_cells) if h and _CR_TABLE_HEADER_RE.search(h)]
+            if cr_cols and len(header_cells) >= 2:
+                out.append(line)
+                i += 1
+                while i < n and lines[i].strip() and sep in lines[i]:
+                    row_line = lines[i]
+                    if sep == "|" and re.match(r"^[\s|:\-]+$", row_line.strip()):
+                        out.append(row_line)
+                        i += 1
+                        continue
+                    has_outer_pipe = sep == "|" and row_line.strip().startswith("|")
+                    has_end_pipe = sep == "|" and row_line.strip().endswith("|")
+                    cells = row_line.strip().strip("|").split("|") if sep == "|" else row_line.split(sep)
+                    changed = False
+                    for col_idx in cr_cols:
+                        if col_idx < len(cells):
+                            cell = cells[col_idx]
+                            new_cell = _replace_outside_tags(
+                                cell,
+                                lambda seg: _TEN_DIGITS_RE.sub(lambda m: vault.register("CR", m.group(1)), seg),
+                            )
+                            if new_cell != cell:
+                                cells[col_idx] = new_cell
+                                changed = True
+                    if changed:
+                        if sep == "|":
+                            rebuilt = "|".join(cells)
+                            if has_outer_pipe:
+                                rebuilt = "|" + rebuilt
+                            if has_end_pipe:
+                                rebuilt = rebuilt + "|"
+                            out.append(rebuilt)
+                        else:
+                            out.append(sep.join(cells))
+                    else:
+                        out.append(row_line)
+                    i += 1
+                continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
 
 # 5. Saudi National ID / Iqama (10 digits starting with 1 or 2)
 _SA_ID_RE = re.compile(r"(?<!\d)([12]\d{9})(?!\d)")
@@ -125,9 +212,11 @@ _AR_STOP_WORDS = {
     "في", "على", "عن", "من", "إلى", "الى", "مع", "بقيمة", "بمبلغ", "للعام",
     "برقم", "والتي", "التي", "الذي", "حيث", "بأن", "ان", "أن", "لديها",
     "حققت", "وقعت", "أبرمت", "ابرمت", "تأسست", "تاسست", "خلال", "ضد", "بين",
+    "السجل", "سجل", "الآيبان", "الايبان", "الايبان:", "الرقم", "رقم", "الضريبي",
+    "المدير", "المفوض", "العنوان", "البريد", "الجوال", "الهاتف", "فرع",
 }
 _AR_ORG_RE = re.compile(
-    rf"(?<![\u0600-\u06FF])({_AR_ORG_PREFIX}(?:\s+[\u0600-\u06FF0-9&\-]+){{1,4}})"
+    rf"(?<![\u0600-\u06FF])({_AR_ORG_PREFIX}(?:[ \t]+[\u0600-\u06FF0-9&\-]+){{1,4}})"
 )
 
 _EN_ORG_RE = re.compile(
@@ -226,6 +315,7 @@ def redact_pii(
                 return f"{m.group(1)}{vault.register('CR', m.group(2))}"
             return _CR_CONTEXT_RE.sub(_r, seg)
         out = _replace_outside_tags(out, _sub_cr)
+        out = _redact_cr_table_columns(out, vault)
 
     if rules.get("sa_id", True):
         def _sub_id(seg: str) -> str:
@@ -259,6 +349,36 @@ def redact_pii(
         out = _replace_outside_tags(out, _sub_ar_org)
         out = _replace_outside_tags(out, _sub_en_org)
 
+    if rules.get("person", True):
+        def _sub_ar_person_label(seg: str) -> str:
+            def _r(m: re.Match[str]) -> str:
+                prefix, full = m.group(1), m.group(2)
+                trimmed = _trim_ar_person(full)
+                if not trimmed:
+                    return m.group(0)
+                suffix = full[len(trimmed):]
+                return f"{prefix}{vault.register('PERSON', trimmed)}{suffix}"
+            return _PERSON_AR_LABEL_RE.sub(_r, seg)
+
+        def _sub_ar_person_hon(seg: str) -> str:
+            def _r(m: re.Match[str]) -> str:
+                prefix, full = m.group(1), m.group(2)
+                trimmed = _trim_ar_person(full)
+                if not trimmed:
+                    return m.group(0)
+                suffix = full[len(trimmed):]
+                return f"{prefix}{vault.register('PERSON', trimmed)}{suffix}"
+            return _PERSON_AR_HONORIFIC_RE.sub(_r, seg)
+
+        def _sub_en_person_label(seg: str) -> str:
+            def _r(m: re.Match[str]) -> str:
+                return f"{m.group(1)}{vault.register('PERSON', m.group(2).strip())}"
+            return _PERSON_EN_LABEL_RE.sub(_r, seg)
+
+        out = _replace_outside_tags(out, _sub_ar_person_label)
+        out = _replace_outside_tags(out, _sub_ar_person_hon)
+        out = _replace_outside_tags(out, _sub_en_person_label)
+
     if rules.get("custom_terms", True) and custom_keywords:
         # Sort longest first so multi-word phrases mask cleanly before single words
         sorted_kw = sorted(set(k.strip() for k in custom_keywords if k.strip()), key=len, reverse=True)
@@ -290,7 +410,7 @@ def assert_no_raw_leaks(masked_text: str, vault: RedactionVault) -> None:
         elif cat in ("EMAIL",):
             if raw.lower() in lower_masked:
                 found = True
-        elif cat in ("TERM", "ORG"):
+        elif cat in ("TERM", "ORG", "PERSON"):
             norm_raw = normalize_arabic(raw).lower()
             if norm_raw and norm_raw in norm_masked:
                 found = True

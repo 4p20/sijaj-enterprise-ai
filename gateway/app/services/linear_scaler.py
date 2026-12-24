@@ -7,7 +7,7 @@ import secrets
 
 from gateway.app.services.pii_engine import RedactionVault
 
-_EXISTING_TAG_RE = re.compile(r"\[(?:ID|IBAN|VAT|CR|PHONE|EMAIL|ORG|TERM)_\d+\]|\[AMT:[^\]]+\]")
+_EXISTING_TAG_RE = re.compile(r"\[(?:ID|IBAN|VAT|CR|PHONE|EMAIL|ORG|TERM|PERSON)_\d+\]|\[AMT:[^\]]+\]")
 
 _FORBIDDEN_HEADER_KEYWORDS = (
     "qty", "quantity", "units", "unit", "count", "headcount", "employees",
@@ -188,6 +188,96 @@ def _replace_outside_tags(text: str, replacer) -> str:
     return "".join(parts)
 
 
+def _scale_delimited_table(lines: list[str], k: float, sep: str = "|") -> tuple[list[str], int]:
+    """Scale monetary columns in pipe- or tab-separated tables without requiring a Markdown |---| separator."""
+    if len(lines) < 2:
+        return lines, 0
+
+    def _split(ln: str) -> list[str]:
+        if sep == "|":
+            return [c.strip() for c in ln.strip().strip("|").split("|")]
+        return [c.strip() for c in ln.split(sep)]
+
+    headers = _split(lines[0])
+    if len(headers) < 2:
+        return lines, 0
+    col_types = [_classify_column(h) for h in headers]
+    if "financial" not in col_types:
+        return lines, 0
+
+    scaled_count = 0
+    out_lines = [lines[0]]
+    for line in lines[1:]:
+        if sep == "|" and re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", line):
+            out_lines.append(line)
+            continue
+        cells = _split(line)
+        new_cells = list(cells)
+        row_changed = False
+        for idx, cell in enumerate(cells):
+            if idx < len(col_types) and col_types[idx] == "financial":
+                new_cell, did_scale = _scale_cell_value(cell, k)
+                if did_scale:
+                    new_cells[idx] = new_cell
+                    scaled_count += 1
+                    row_changed = True
+        if row_changed:
+            if sep == "|":
+                has_start = line.lstrip().startswith("|")
+                has_end = line.rstrip().endswith("|")
+                rebuilt = " | ".join(new_cells)
+                if has_start:
+                    rebuilt = "| " + rebuilt
+                if has_end:
+                    rebuilt = rebuilt + " |"
+                out_lines.append(rebuilt)
+            else:
+                out_lines.append(sep.join(new_cells))
+        else:
+            out_lines.append(line)
+    return out_lines, scaled_count
+
+
+# Labeled financial line pattern (e.g. "إجمالي الإيرادات: 10,000,000" or "Total Payroll: 1,400,000")
+_FIN_LABEL_WORDS = (
+    r"(?:إجمالي\s+الإيرادات|اجمالي\s+الايرادات|الإيرادات|الايرادات|إجمالي\s+التكاليف|اجمالي\s+التكاليف|"
+    r"التكاليف|تكلفة\s+البضاعة|تكلفه\s+البضاعه|تكلفة\s+المبيعات|المصروفات(?:\s+التشغيلية)?|"
+    r"مصاريف(?:\s+تشغيلية)?|إجمالي\s+الرواتب|اجمالي\s+الرواتب|مسير\s+الرواتب|الرواتب|صافي\s+الربح|"
+    r"مجمل\s+الربح|إجمالي\s+الربح|قيمة\s+العقد|قيمة\s+الفاتورة|الضريبة|الميزانية|المبلغ|الراتب|"
+    r"Total\s+Revenue|Revenue|Total\s+Costs?|COGS|OpEx|Operating\s+Expenses?|Total\s+Payroll|Payroll|"
+    r"Gross\s+Profit|Net\s+Profit|Net\s+Income|EBITDA|Total\s+Budget|Budget|Contract\s+Value|"
+    r"Invoice\s+Total|Subtotal|Grand\s+Total|Total\s+Amount|Salary|Salaries)"
+)
+_LABELED_FIN_VALUE_RE = re.compile(
+    rf"(?P<label>(?<![A-Za-z0-9_\u0600-\u06FF]){_FIN_LABEL_WORDS}[ \t]*[:：][ \t]*(?:(?:SAR|USD|EUR|GBP|AED|ر\.س|\$|€|£)[ \t]*)?)(?P<num>[-+]?\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|[-+]?\d+(?:\.\d+)?)(?![ \t]*%|\d|[A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _scale_labeled_financial_lines(text: str, k: float) -> tuple[str, int]:
+    cnt = 0
+
+    def _rep(m: re.Match[str]) -> str:
+        nonlocal cnt
+        raw_num = m.group("num")
+        compact = raw_num.replace(",", "").lstrip("+-")
+        # Skip pure 10-digit/15-digit identifiers (ID/CR/VAT) and years 1990-2035
+        if compact.isdigit() and len(compact) in (10, 15):
+            return m.group(0)
+        if compact.isdigit() and len(compact) == 4 and 1990 <= int(compact) <= 2035:
+            return m.group(0)
+        try:
+            val = float(raw_num.replace(",", ""))
+        except ValueError:
+            return m.group(0)
+        if abs(val) < 100.0:
+            return m.group(0)
+        cnt += 1
+        return f"{m.group('label')}[AMT:{_format_scaled_inner(val * k)}]"
+
+    return _LABELED_FIN_VALUE_RE.sub(_rep, text), cnt
+
+
 def scale_financial_payload(
     text: str,
     vault: RedactionVault,
@@ -223,6 +313,38 @@ def scale_financial_payload(
             total_scaled += cnt
             i = j
             continue
+
+        # Pipe-separated table without Markdown separator row (common from PDF layout extraction)
+        if "|" in line and i + 1 < n and "|" in raw_lines[i + 1]:
+            header_cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(header_cells) >= 2 and "financial" in [_classify_column(h) for h in header_cells]:
+                block = [line]
+                j = i + 1
+                while j < n and raw_lines[j].strip() and "|" in raw_lines[j]:
+                    block.append(raw_lines[j])
+                    j += 1
+                new_block, cnt = _scale_delimited_table(block, k, sep="|")
+                if cnt > 0:
+                    processed_lines.extend(new_block)
+                    total_scaled += cnt
+                    i = j
+                    continue
+
+        # Tab-separated table detection
+        if "\t" in line and i + 1 < n and "\t" in raw_lines[i + 1]:
+            header_cells = [c.strip() for c in line.split("\t")]
+            if len(header_cells) >= 2 and "financial" in [_classify_column(h) for h in header_cells]:
+                block = [line]
+                j = i + 1
+                while j < n and raw_lines[j].strip() and "\t" in raw_lines[j]:
+                    block.append(raw_lines[j])
+                    j += 1
+                new_block, cnt = _scale_delimited_table(block, k, sep="\t")
+                if cnt > 0:
+                    processed_lines.extend(new_block)
+                    total_scaled += cnt
+                    i = j
+                    continue
 
         # CSV block detection (2+ consecutive lines with same comma count >= 1)
         if "," in line and not line.strip().startswith("#"):
@@ -269,6 +391,8 @@ def scale_financial_payload(
 
         seg = _CURRENCY_PREFIX_RE.sub(_rep_prefix, seg)
         seg = _CURRENCY_SUFFIX_RE.sub(_rep_suffix, seg)
+        seg, lbl_cnt = _scale_labeled_financial_lines(seg, k)
+        total_scaled += lbl_cnt
         return seg
 
     out = _replace_outside_tags(out, _scale_inline)

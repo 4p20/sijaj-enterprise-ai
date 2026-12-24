@@ -208,6 +208,8 @@ async def worker_chat_completions(request: Request) -> StreamingResponse:
         "model": requested_model,
         "messages": body.get("messages") or [],
         "temperature": float(body.get("temperature", 0.2)),
+        "max_tokens": int(body.get("max_tokens", 4096)),
+        "chat_template_kwargs": body.get("chat_template_kwargs") or {"enable_thinking": False},
         "stream": True,
     }
 

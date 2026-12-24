@@ -7,7 +7,7 @@ from gateway.app.services.pii_engine import RedactionVault
 
 _MAX_TAG_LEN = 48
 _AMT_TAG_RE = re.compile(r"^\[AMT:\s*([-+]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[-+]?\d+(?:\.\d+)?)\s*\]$")
-_ENTITY_TAG_RE = re.compile(r"^\[(?:ID|IBAN|VAT|CR|PHONE|EMAIL|ORG|TERM)_\d+\]$")
+_ENTITY_TAG_RE = re.compile(r"^\[(?:ID|IBAN|VAT|CR|PHONE|EMAIL|ORG|TERM|PERSON)_\d+\]$")
 
 
 class StreamRehydrator:
@@ -49,7 +49,7 @@ class StreamRehydrator:
         if "\n" in candidate or "\r" in candidate:
             return False
         inner = candidate[1:]
-        valid_prefixes = ("AMT:", "ID_", "IBAN_", "VAT_", "CR_", "PHONE_", "EMAIL_", "ORG_", "TERM_")
+        valid_prefixes = ("AMT:", "ID_", "IBAN_", "VAT_", "CR_", "PHONE_", "EMAIL_", "ORG_", "TERM_", "PERSON_")
         for pref in valid_prefixes:
             if pref.startswith(inner) or inner.startswith(pref):
                 return True

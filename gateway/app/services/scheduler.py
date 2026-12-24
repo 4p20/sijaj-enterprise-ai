@@ -7,7 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 
@@ -372,6 +372,7 @@ async def stream_worker_completion(
     model_filename: str = "",
     temperature: float = 0.2,
     timeout_seconds: float = 180.0,
+    on_status: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> AsyncIterator[str]:
     """Stream SSE token chunks from local runtime, WebSocket peer, or HTTP LAN worker node."""
     transport = node.get("transport") or "http"
@@ -380,6 +381,7 @@ async def stream_worker_completion(
             messages,
             model_ref=model_filename,
             temperature=temperature,
+            on_status=on_status,
         ):
             yield chunk
         return
@@ -401,8 +403,13 @@ async def stream_worker_completion(
         "model": model_filename or node.get("loaded_model") or "",
         "messages": messages,
         "temperature": temperature,
+        "max_tokens": 4096,
+        "chat_template_kwargs": {"enable_thinking": False},
         "stream": True,
     }
+    emitted = 0
+    reasoning_buf: list[str] = []
+    notified_thinking = False
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds, connect=8.0)) as client:
         async with client.stream("POST", url, headers=headers, json=payload) as resp:
             if resp.status_code >= 400:
@@ -425,4 +432,16 @@ async def stream_worker_completion(
                     delta = choices[0].get("delta") or {}
                     content = delta.get("content")
                     if content:
+                        emitted += 1
                         yield content
+                    else:
+                        r_chunk = delta.get("reasoning_content")
+                        if r_chunk:
+                            reasoning_buf.append(r_chunk)
+                            if not notified_thinking and on_status is not None:
+                                notified_thinking = True
+                                await on_status("thinking", "Worker model is reasoning...")
+    if emitted == 0 and reasoning_buf:
+        fallback_text = "".join(reasoning_buf).strip()
+        if fallback_text:
+            yield fallback_text

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -29,7 +30,12 @@ from gateway.app.services.domain_tools import (
     dispatch_tool,
     format_verified_calculations_xml,
 )
-from gateway.app.services.pii_engine import LeakDetectedError, RedactionVault
+from gateway.app.services.pii_engine import (
+    LeakDetectedError,
+    RedactionVault,
+    assert_no_raw_leaks,
+    redact_pii,
+)
 from gateway.app.services.privacy_router import (
     decide_route,
     estimate_tokens,
@@ -292,24 +298,26 @@ async def send_chat_message(
             f"{doc_xml}"
         )
 
-    # Phase 2: Deterministic exact Decimal calculations on detected financial tables
-    verified_tools, verified_results, verified_xml_local = detect_and_run_verified_calculations(full_user_input)
-
-    # Phase 4: Offline-first Hybrid RAG retrieval
-    rag_chunks = hybrid_search(payload.content, top_k=4)
+    # Offload synchronous CPU/SQLite analysis so event loop remains responsive
+    verified_tools, verified_results, verified_xml_local = await asyncio.to_thread(
+        detect_and_run_verified_calculations, full_user_input
+    )
+    rag_chunks = await asyncio.to_thread(hybrid_search, payload.content, 4)
     rag_sources = list(dict.fromkeys([c["title"] for c in rag_chunks]))
     rag_xml = format_knowledge_context(rag_chunks)
 
     provider = _get_default_cloud_provider(payload.provider_id)
     online_nodes = scheduler.count_online_nodes()
-    decision = decide_route(
-        full_user_input,
-        policies,
-        routing_mode=payload.routing_mode,
-        force_local=payload.force_local,
-        force_cloud=payload.force_cloud,
-        local_nodes_online=online_nodes,
-        cloud_provider_ready=(provider is not None),
+    decision = await asyncio.to_thread(
+        lambda: decide_route(
+            full_user_input,
+            policies,
+            routing_mode=payload.routing_mode,
+            force_local=payload.force_local,
+            force_cloud=payload.force_cloud,
+            local_nodes_online=online_nodes,
+            cloud_provider_ready=(provider is not None),
+        )
     )
 
     now = utc_now_iso()
@@ -348,343 +356,456 @@ async def send_chat_message(
     requested_model = _get_default_local_model(payload.model_slug)
 
     async def event_stream() -> AsyncIterator[str]:
-        route_path = decision.route_path
-        start_time = time.perf_counter()
-        first_token_time: float | None = None
-        output_chunks: list[str] = []
-        used_node_id = ""
-        used_node_name = ""
-        used_model = ""
-        provider_name = ""
-        redaction_counts: dict[str, int] = dict(decision.pii_counts)
-        scaling_applied = False
-        vault = RedactionVault()
-        status_str = "ok"
-        detail_safe = decision.reason
+        event_queue: asyncio.Queue[str | None] = asyncio.Queue()
 
-        try:
-            yield _sse_event(
-                "meta",
-                {
-                    "user_message_id": user_msg_id,
-                    "route_path": route_path,
-                    "reason": decision.reason,
-                    "is_sensitive": decision.is_sensitive,
-                    "pii_counts": decision.pii_counts,
-                    "scaling_needed": decision.scaling_needed,
-                    "estimated_tokens": decision.estimated_tokens,
-                    "extracted_chars": extracted_chars_total,
-                    "extracted_tokens": extracted_tokens_total,
-                    "attached_files": attached_files_count,
-                    "ocr_confidence": min_ocr_conf,
-                    "verified_tools": verified_tools,
-                    "rag_sources": rag_sources,
-                },
-            )
+        async def emit(event: str, data: dict[str, Any]) -> None:
+            await event_queue.put(_sse_event(event, data))
 
-            if route_path == "BLOCKED":
-                status_str = "blocked"
-                msg = _blocked_message(decision.reason)
-                output_chunks.append(msg)
-                yield _sse_event("delta", {"text": msg})
-            elif route_path == "MASKED_CLOUD_PROXY" and provider is not None:
-                try:
-                    masked_messages: list[dict[str, str]] = []
-                    for hm in history[-10:]:
-                        masked_hist, vault = prepare_masked_payload(hm["content"], policies, vault=vault)
-                        masked_messages.append({"role": hm["role"], "content": masked_hist})
-                    masked_current, vault = prepare_masked_payload(full_user_input, policies, vault=vault)
-                    if verified_tools:
-                        # Scale deterministic math outputs using the SAME k factor so Cloud sees consistent numbers
-                        scaled_calc_xml = format_verified_calculations_xml(
-                            verified_results,
-                            tools_used=verified_tools,
-                            k_factor=vault.k_factor if vault.scaling_applied else None,
+        async def on_status(stage: str, message: str) -> None:
+            await emit("status", {"stage": stage, "message": message})
+
+        async def _producer() -> None:
+            route_path = decision.route_path
+            start_time = time.perf_counter()
+            first_token_time: float | None = None
+            output_chunks: list[str] = []
+            used_node_id = ""
+            used_node_name = ""
+            used_model = ""
+            provider_name = ""
+            redaction_counts: dict[str, int] = dict(decision.pii_counts)
+            scaling_applied = False
+            vault = RedactionVault()
+            status_str = "ok"
+            detail_safe = decision.reason
+
+            try:
+                await emit(
+                    "meta",
+                    {
+                        "user_message_id": user_msg_id,
+                        "route_path": route_path,
+                        "reason": decision.reason,
+                        "is_sensitive": decision.is_sensitive,
+                        "pii_counts": decision.pii_counts,
+                        "scaling_needed": decision.scaling_needed,
+                        "estimated_tokens": decision.estimated_tokens,
+                        "extracted_chars": extracted_chars_total,
+                        "extracted_tokens": extracted_tokens_total,
+                        "attached_files": attached_files_count,
+                        "ocr_confidence": min_ocr_conf,
+                        "verified_tools": verified_tools,
+                        "rag_sources": rag_sources,
+                    },
+                )
+
+                if route_path == "BLOCKED":
+                    status_str = "blocked"
+                    msg = _blocked_message(decision.reason)
+                    output_chunks.append(msg)
+                    await emit("delta", {"text": msg})
+
+                elif route_path == "MASKED_CLOUD_PROXY" and provider is not None:
+                    await on_status("masking", "Applying Saudi PII redaction & linear financial scaling...")
+                    try:
+                        masked_messages: list[dict[str, str]] = []
+                        for hm in history[-10:]:
+                            masked_hist, vault = prepare_masked_payload(hm["content"], policies, vault=vault)
+                            masked_messages.append({"role": hm["role"], "content": masked_hist})
+                        masked_current, vault = prepare_masked_payload(full_user_input, policies, vault=vault)
+                        if verified_tools:
+                            scaled_calc_xml = format_verified_calculations_xml(
+                                verified_results,
+                                tools_used=verified_tools,
+                                k_factor=vault.k_factor if vault.scaling_applied else None,
+                            )
+                            scaled_calc_xml, vault = redact_pii(scaled_calc_xml, policies, vault=vault)
+                            assert_no_raw_leaks(scaled_calc_xml, vault)
+                            masked_current = f"{masked_current}\n\n{scaled_calc_xml}"
+                        if rag_xml:
+                            masked_rag, vault = prepare_masked_payload(rag_xml, policies, vault=vault)
+                            masked_current = f"{masked_current}\n\n{masked_rag}"
+
+                        # Final fail-closed check across the entire outbound payload
+                        assert_no_raw_leaks(masked_current, vault)
+
+                        scaling_applied = vault.scaling_applied
+                        redaction_counts = vault.summary_counts()
+                        sys_prompt = build_enterprise_system_prompt(
+                            domain_mode=payload.domain_mode,
+                            route_path="MASKED_CLOUD_PROXY",
+                            scaling_applied=scaling_applied,
+                            has_verified_math=bool(verified_tools),
+                            has_rag=bool(rag_chunks),
+                            low_ocr_warning=low_ocr_warning,
                         )
-                        masked_current = f"{masked_current}\n\n{scaled_calc_xml}"
-                    if rag_xml:
-                        masked_rag, vault = prepare_masked_payload(rag_xml, policies, vault=vault)
-                        masked_current = f"{masked_current}\n\n{masked_rag}"
+                        cloud_payload = [
+                            {"role": "system", "content": sys_prompt},
+                            *masked_messages,
+                            {"role": "user", "content": masked_current},
+                        ]
+                    except LeakDetectedError as leak_exc:
+                        log_audit_event(
+                            action="LEAK_ABORT_FALLBACK",
+                            user_id=user["id"],
+                            username=user["username"],
+                            route_path="LOCAL_LAN",
+                            pii_counts=vault.summary_counts(),
+                            scaling_applied=vault.scaling_applied,
+                            payload_tokens=decision.estimated_tokens,
+                            status="blocked",
+                            detail_safe=str(leak_exc),
+                        )
+                        route_path = "LOCAL_LAN"
+                        detail_safe = "leak_abort_fallback_local"
+                        await emit(
+                            "meta",
+                            {
+                                "route_path": "LOCAL_LAN",
+                                "reason": "leak_abort_fallback_local",
+                                "leak_abort": True,
+                            },
+                        )
+                    else:
+                        provider_name = provider["name"]
+                        used_model = provider["model_name"]
+                        # Ephemeral leak-free preview sent ONLY over live SSE (never persisted to SQLite)
+                        await emit(
+                            "meta",
+                            {
+                                "route_path": "MASKED_CLOUD_PROXY",
+                                "provider_name": provider_name,
+                                "model_used": used_model,
+                                "pii_counts": redaction_counts,
+                                "scaling_applied": scaling_applied,
+                                "masked_preview": masked_current[:1500],
+                            },
+                        )
+                        await on_status(
+                            "cloud_connecting",
+                            f"Sending masked payload to {provider_name} ({used_model})...",
+                        )
+                        api_key = decrypt_secret(provider["api_key_encrypted"])
+                        rehydrator = StreamRehydrator(vault)
+                        model_override: dict[str, str] = {}
+                        async for raw_chunk in stream_cloud_completion(
+                            provider,
+                            api_key,
+                            cloud_payload,
+                            on_status=on_status,
+                            model_override_out=model_override,
+                        ):
+                            if model_override.get("model") and model_override["model"] != used_model:
+                                used_model = model_override["model"]
+                                await emit(
+                                    "meta",
+                                    {"route_path": "MASKED_CLOUD_PROXY", "model_used": used_model},
+                                )
+                            clean_chunk = rehydrator.feed(raw_chunk)
+                            if clean_chunk:
+                                if first_token_time is None:
+                                    first_token_time = time.perf_counter()
+                                output_chunks.append(clean_chunk)
+                                await emit("delta", {"text": clean_chunk})
+                        tail = rehydrator.flush()
+                        if tail:
+                            output_chunks.append(tail)
+                            await emit("delta", {"text": tail})
 
-                    scaling_applied = vault.scaling_applied
-                    redaction_counts = vault.summary_counts()
+                if route_path == "DIRECT_CLOUD" and provider is not None:
+                    provider_name = provider["name"]
+                    used_model = provider["model_name"]
+                    await on_status(
+                        "cloud_connecting",
+                        f"Connecting to {provider_name} ({used_model})...",
+                    )
+                    api_key = decrypt_secret(provider["api_key_encrypted"])
+                    direct_input = full_user_input
+                    if verified_xml_local:
+                        direct_input = f"{direct_input}\n\n{verified_xml_local}"
+                    if rag_xml:
+                        direct_input = f"{direct_input}\n\n{rag_xml}"
                     sys_prompt = build_enterprise_system_prompt(
                         domain_mode=payload.domain_mode,
-                        route_path="MASKED_CLOUD_PROXY",
-                        scaling_applied=scaling_applied,
+                        route_path="DIRECT_CLOUD",
                         has_verified_math=bool(verified_tools),
                         has_rag=bool(rag_chunks),
                         low_ocr_warning=low_ocr_warning,
                     )
                     cloud_payload = [
                         {"role": "system", "content": sys_prompt},
-                        *masked_messages,
-                        {"role": "user", "content": masked_current},
+                        *history[-12:],
+                        {"role": "user", "content": direct_input},
                     ]
-                except LeakDetectedError as leak_exc:
-                    log_audit_event(
-                        action="LEAK_ABORT_FALLBACK",
-                        user_id=user["id"],
-                        username=user["username"],
+                    model_override = {}
+                    async for chunk in stream_cloud_completion(
+                        provider,
+                        api_key,
+                        cloud_payload,
+                        on_status=on_status,
+                        model_override_out=model_override,
+                    ):
+                        if model_override.get("model") and model_override["model"] != used_model:
+                            used_model = model_override["model"]
+                            await emit("meta", {"route_path": "DIRECT_CLOUD", "model_used": used_model})
+                        if first_token_time is None:
+                            first_token_time = time.perf_counter()
+                        output_chunks.append(chunk)
+                        await emit("delta", {"text": chunk})
+
+                if route_path == "LOCAL_LAN":
+                    local_input = full_user_input
+                    if verified_xml_local:
+                        local_input = f"{local_input}\n\n{verified_xml_local}"
+                    if rag_xml:
+                        local_input = f"{local_input}\n\n{rag_xml}"
+                    sys_prompt = build_enterprise_system_prompt(
+                        domain_mode=payload.domain_mode,
                         route_path="LOCAL_LAN",
-                        pii_counts=vault.summary_counts(),
-                        scaling_applied=vault.scaling_applied,
-                        payload_tokens=decision.estimated_tokens,
-                        status="blocked",
-                        detail_safe=str(leak_exc),
+                        has_verified_math=bool(verified_tools),
+                        has_rag=bool(rag_chunks),
+                        low_ocr_warning=low_ocr_warning,
                     )
-                    route_path = "LOCAL_LAN"
-                    detail_safe = "leak_abort_fallback_local"
-                    yield _sse_event(
-                        "meta",
-                        {
-                            "route_path": "LOCAL_LAN",
-                            "reason": "leak_abort_fallback_local",
-                            "leak_abort": True,
-                        },
-                    )
-                else:
-                    provider_name = provider["name"]
-                    used_model = provider["model_name"]
-                    api_key = decrypt_secret(provider["api_key_encrypted"])
-                    rehydrator = StreamRehydrator(vault)
-                    async for raw_chunk in stream_cloud_completion(provider, api_key, cloud_payload):
-                        clean_chunk = rehydrator.feed(raw_chunk)
-                        if clean_chunk:
-                            if first_token_time is None:
-                                first_token_time = time.perf_counter()
-                            output_chunks.append(clean_chunk)
-                            yield _sse_event("delta", {"text": clean_chunk})
-                    tail = rehydrator.flush()
-                    if tail:
-                        output_chunks.append(tail)
-                        yield _sse_event("delta", {"text": tail})
+                    local_messages = [
+                        {"role": "system", "content": sys_prompt},
+                        *history[-10:],
+                        {"role": "user", "content": local_input},
+                    ]
+                    excluded_nodes: set[str] = set()
+                    succeeded = False
+                    last_err = ""
 
-            if route_path == "DIRECT_CLOUD" and provider is not None:
-                provider_name = provider["name"]
-                used_model = provider["model_name"]
-                api_key = decrypt_secret(provider["api_key_encrypted"])
-                direct_input = full_user_input
-                if verified_xml_local:
-                    direct_input = f"{direct_input}\n\n{verified_xml_local}"
-                if rag_xml:
-                    direct_input = f"{direct_input}\n\n{rag_xml}"
-                sys_prompt = build_enterprise_system_prompt(
-                    domain_mode=payload.domain_mode,
-                    route_path="DIRECT_CLOUD",
-                    has_verified_math=bool(verified_tools),
-                    has_rag=bool(rag_chunks),
-                    low_ocr_warning=low_ocr_warning,
-                )
-                cloud_payload = [
-                    {"role": "system", "content": sys_prompt},
-                    *history[-12:],
-                    {"role": "user", "content": direct_input},
-                ]
-                async for chunk in stream_cloud_completion(provider, api_key, cloud_payload):
-                    if first_token_time is None:
-                        first_token_time = time.perf_counter()
-                    output_chunks.append(chunk)
-                    yield _sse_event("delta", {"text": chunk})
+                    for _attempt in range(3):
+                        async def _on_q(pos: int) -> None:
+                            await emit("queue", {"queue_position": pos})
+                            await on_status("queued", f"Queued for local GPU (position #{pos})...")
 
-            if route_path == "LOCAL_LAN":
-                local_input = full_user_input
-                if verified_xml_local:
-                    local_input = f"{local_input}\n\n{verified_xml_local}"
-                if rag_xml:
-                    local_input = f"{local_input}\n\n{rag_xml}"
-                sys_prompt = build_enterprise_system_prompt(
-                    domain_mode=payload.domain_mode,
-                    route_path="LOCAL_LAN",
-                    has_verified_math=bool(verified_tools),
-                    has_rag=bool(rag_chunks),
-                    low_ocr_warning=low_ocr_warning,
-                )
-                local_messages = [
-                    {"role": "system", "content": sys_prompt},
-                    *history[-10:],
-                    {"role": "user", "content": local_input},
-                ]
-                excluded_nodes: set[str] = set()
-                succeeded = False
-                last_err = ""
-
-                for _attempt in range(3):
-                    queue_events: list[int] = []
-
-                    async def _on_q(pos: int) -> None:
-                        queue_events.append(pos)
-
-                    node = await scheduler.acquire_node_with_queue(
-                        requested_model=requested_model,
-                        exclude_node_ids=excluded_nodes,
-                        preferred_node_id=payload.preferred_node_id,
-                        timeout_seconds=60.0,
-                        on_queue_position=_on_q,
-                    )
-                    for qpos in queue_events:
-                        yield _sse_event("queue", {"queue_position": qpos})
-
-                    if node is None:
-                        status_str = "error"
-                        err_msg = (
-                            "No local model runner or LAN Worker laptop is currently online. "
-                            "Open Local Models (النماذج المحلية) to download/import a .gguf model on this PC, "
-                            "or Connect Devices (ربط الأجهزة) to pair a friend's laptop."
+                        node = await scheduler.acquire_node_with_queue(
+                            requested_model=requested_model,
+                            exclude_node_ids=excluded_nodes,
+                            preferred_node_id=payload.preferred_node_id,
+                            timeout_seconds=60.0,
+                            on_queue_position=_on_q,
                         )
-                        output_chunks.append(err_msg)
-                        yield _sse_event("delta", {"text": err_msg})
-                        break
 
-                    used_node_id = node["id"]
-                    used_node_name = node["display_name"]
-                    used_model = requested_model or node.get("loaded_model") or "local-gguf"
-                    yield _sse_event(
-                        "node",
-                        {
-                            "node_id": used_node_id,
-                            "node_name": used_node_name,
-                            "backend": node["backend"],
-                            "model": used_model,
-                        },
-                    )
-                    got_first = False
-                    node_start = time.perf_counter()
-                    try:
-                        async for chunk in stream_worker_completion(
-                            node,
-                            local_messages,
-                            model_filename=requested_model,
-                        ):
-                            if not got_first:
-                                got_first = True
-                                if first_token_time is None:
-                                    first_token_time = time.perf_counter()
-                            output_chunks.append(chunk)
-                            yield _sse_event("delta", {"text": chunk})
-                        elapsed_node = max(0.05, time.perf_counter() - node_start)
-                        comp_toks = estimate_tokens("".join(output_chunks))
-                        scheduler.release_node(
-                            used_node_id,
-                            latency_ms=int(elapsed_node * 1000),
-                            tokens_per_sec=comp_toks / elapsed_node,
-                            loaded_model=used_model,
-                        )
-                        succeeded = True
-                        break
-                    except Exception as exc:
-                        last_err = str(exc)
-                        scheduler.release_node(used_node_id)
-                        if got_first:
+                        if node is None:
                             status_str = "error"
-                            yield _sse_event("error", {"message": f"Stream interrupted: {last_err}"})
+                            err_msg = (
+                                "No local model runner or LAN Worker laptop is currently online. "
+                                "Open Local Models (النماذج المحلية) to download/import a .gguf model on this PC, "
+                                "or Connect Devices (ربط الأجهزة) to pair a friend's laptop."
+                            )
+                            output_chunks.append(err_msg)
+                            await emit("delta", {"text": err_msg})
+                            await emit("error", {"message": err_msg})
                             break
-                        excluded_nodes.add(used_node_id)
-                        continue
 
-                if not succeeded and last_err and not output_chunks:
+                        used_node_id = node["id"]
+                        used_node_name = node["display_name"]
+                        used_model = requested_model or node.get("loaded_model") or "local-gguf"
+                        await emit(
+                            "node",
+                            {
+                                "node_id": used_node_id,
+                                "node_name": used_node_name,
+                                "backend": node["backend"],
+                                "model": used_model,
+                            },
+                        )
+                        await on_status("local_generating", f"Running {used_model} on {used_node_name}...")
+                        got_first = False
+                        released = False
+                        node_start = time.perf_counter()
+                        try:
+                            async for chunk in stream_worker_completion(
+                                node,
+                                local_messages,
+                                model_filename=requested_model,
+                                on_status=on_status,
+                            ):
+                                if not got_first:
+                                    got_first = True
+                                    if first_token_time is None:
+                                        first_token_time = time.perf_counter()
+                                output_chunks.append(chunk)
+                                await emit("delta", {"text": chunk})
+                            elapsed_node = max(0.05, time.perf_counter() - node_start)
+                            comp_toks = estimate_tokens("".join(output_chunks))
+                            scheduler.release_node(
+                                used_node_id,
+                                latency_ms=int(elapsed_node * 1000),
+                                tokens_per_sec=comp_toks / elapsed_node if comp_toks > 0 else None,
+                                loaded_model=used_model,
+                            )
+                            released = True
+                            succeeded = True
+                            break
+                        except Exception as exc:
+                            last_err = str(exc)
+                            scheduler.release_node(used_node_id)
+                            released = True
+                            if got_first:
+                                status_str = "error"
+                                msg = f"\n\nStream interrupted: {last_err}"
+                                output_chunks.append(msg)
+                                await emit("delta", {"text": msg})
+                                await emit("error", {"message": f"Stream interrupted: {last_err}"})
+                                break
+                            excluded_nodes.add(used_node_id)
+                            continue
+                        finally:
+                            # Guarantee slot release even on CancelledError / GeneratorExit
+                            if not released:
+                                scheduler.release_node(used_node_id)
+
+                    if not succeeded and last_err and not output_chunks:
+                        status_str = "error"
+                        fail_msg = f"Local LAN worker inference failed after failover retries: {last_err}"
+                        output_chunks.append(fail_msg)
+                        await emit("delta", {"text": fail_msg})
+                        await emit("error", {"message": fail_msg})
+
+                # Never silently finish with zero output on "ok"
+                if status_str == "ok" and not output_chunks:
                     status_str = "error"
-                    fail_msg = f"Local LAN worker inference failed after failover retries: {last_err}"
-                    output_chunks.append(fail_msg)
-                    yield _sse_event("delta", {"text": fail_msg})
+                    empty_msg = (
+                        f"Model '{used_model or 'unknown'}' completed with an empty response. "
+                        "Check model compatibility, provider status, or retry."
+                    )
+                    detail_safe = "empty_model_response"
+                    output_chunks.append(empty_msg)
+                    await emit("delta", {"text": empty_msg})
+                    await emit("error", {"message": empty_msg})
 
-        except Exception as exc:
-            status_str = "error"
-            detail_safe = str(exc)[:200]
-            err_text = f"Inference error: {detail_safe}"
-            output_chunks.append(err_text)
-            yield _sse_event("error", {"message": detail_safe})
-        finally:
-            vault.wipe()
+            except asyncio.CancelledError:
+                status_str = "cancelled"
+                detail_safe = "client_disconnected"
+                raise
+            except Exception as exc:
+                status_str = "error"
+                detail_safe = str(exc)[:260]
+                err_text = f"Inference error: {detail_safe}"
+                visible_chunk = f"\n\n{err_text}" if output_chunks else err_text
+                output_chunks.append(visible_chunk)
+                await emit("delta", {"text": visible_chunk})
+                await emit("error", {"message": detail_safe})
+            finally:
+                vault.wipe()
 
-            total_elapsed = max(0.01, time.perf_counter() - start_time)
-            ttft_ms = int(((first_token_time - start_time) * 1000)) if first_token_time else int(total_elapsed * 1000)
-            final_text = "".join(output_chunks)
-            comp_tokens = estimate_tokens(final_text) if final_text else 0
-            gen_window = max(0.05, time.perf_counter() - (first_token_time or start_time))
-            tps = round(comp_tokens / gen_window, 2) if comp_tokens > 0 else 0.0
-
-            asst_msg_id = str(uuid.uuid4())
-            receipt_meta = {
-                "extracted_chars": extracted_chars_total,
-                "extracted_tokens": extracted_tokens_total,
-                "attached_files": attached_files_count,
-                "node_name": used_node_name,
-                "provider_name": provider_name,
-                "scaling_applied": scaling_applied,
-                "verified_tools": verified_tools,
-                "rag_sources": rag_sources,
-                "ocr_confidence": min_ocr_conf,
-            }
-            with db_session() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO messages (
-                        id, conversation_id, role, content, attachments_json, route_path, node_id, model_used,
-                        redaction_summary_json, ttft_ms, tokens_per_sec, prompt_tokens,
-                        completion_tokens, created_at
-                    ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        asst_msg_id,
-                        payload.conversation_id,
-                        final_text,
-                        json.dumps(receipt_meta, ensure_ascii=False),
-                        route_path,
-                        used_node_id,
-                        used_model,
-                        json.dumps(redaction_counts, ensure_ascii=False),
-                        ttft_ms,
-                        tps,
-                        decision.estimated_tokens,
-                        comp_tokens,
-                        utc_now_iso(),
-                    ),
+                total_elapsed = max(0.01, time.perf_counter() - start_time)
+                ttft_ms = (
+                    int((first_token_time - start_time) * 1000)
+                    if first_token_time
+                    else int(total_elapsed * 1000)
                 )
-                conn.execute(
-                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                    (utc_now_iso(), payload.conversation_id),
-                )
+                final_text = "".join(output_chunks)
+                if status_str == "error":
+                    comp_tokens = 0
+                    tps = 0.0
+                else:
+                    comp_tokens = estimate_tokens(final_text) if final_text else 0
+                    gen_window = max(0.05, time.perf_counter() - (first_token_time or start_time))
+                    tps = round(comp_tokens / gen_window, 2) if comp_tokens > 0 else 0.0
 
-            log_audit_event(
-                action="CHAT_COMPLETION",
-                user_id=user["id"],
-                username=user["username"],
-                route_path=route_path,
-                node_id=used_node_id,
-                provider_name=provider_name,
-                pii_counts=redaction_counts,
-                scaling_applied=scaling_applied,
-                payload_tokens=decision.estimated_tokens + comp_tokens,
-                latency_ms=int(total_elapsed * 1000),
-                tokens_per_sec=tps,
-                status=status_str,
-                detail_safe=f"{detail_safe} | model={used_model} | doc_chars={extracted_chars_total} | tools={','.join(verified_tools)} | rag={len(rag_sources)}",
-            )
-
-            yield _sse_event(
-                "done",
-                {
-                    "message_id": asst_msg_id,
-                    "route_path": route_path,
-                    "node_id": used_node_id,
-                    "node_name": used_node_name,
-                    "model_used": used_model,
-                    "provider_name": provider_name,
-                    "redaction_summary": redaction_counts,
-                    "scaling_applied": scaling_applied,
+                asst_msg_id = str(uuid.uuid4())
+                receipt_meta = {
                     "extracted_chars": extracted_chars_total,
                     "extracted_tokens": extracted_tokens_total,
                     "attached_files": attached_files_count,
+                    "node_name": used_node_name,
+                    "provider_name": provider_name,
+                    "scaling_applied": scaling_applied,
                     "verified_tools": verified_tools,
                     "rag_sources": rag_sources,
                     "ocr_confidence": min_ocr_conf,
-                    "ttft_ms": ttft_ms,
-                    "tokens_per_sec": tps,
-                    "prompt_tokens": decision.estimated_tokens,
-                    "completion_tokens": comp_tokens,
-                },
-            )
+                }
+                if final_text or status_str != "cancelled":
+                    with db_session() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO messages (
+                                id, conversation_id, role, content, attachments_json, route_path, node_id, model_used,
+                                redaction_summary_json, ttft_ms, tokens_per_sec, prompt_tokens,
+                                completion_tokens, created_at
+                            ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                asst_msg_id,
+                                payload.conversation_id,
+                                final_text,
+                                json.dumps(receipt_meta, ensure_ascii=False),
+                                route_path,
+                                used_node_id,
+                                used_model,
+                                json.dumps(redaction_counts, ensure_ascii=False),
+                                ttft_ms,
+                                tps,
+                                decision.estimated_tokens,
+                                comp_tokens,
+                                utc_now_iso(),
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                            (utc_now_iso(), payload.conversation_id),
+                        )
+
+                log_audit_event(
+                    action="CHAT_COMPLETION",
+                    user_id=user["id"],
+                    username=user["username"],
+                    route_path=route_path,
+                    node_id=used_node_id,
+                    provider_name=provider_name,
+                    pii_counts=redaction_counts,
+                    scaling_applied=scaling_applied,
+                    payload_tokens=decision.estimated_tokens + comp_tokens,
+                    latency_ms=int(total_elapsed * 1000),
+                    tokens_per_sec=tps,
+                    status=status_str,
+                    detail_safe=f"{detail_safe} | model={used_model} | doc_chars={extracted_chars_total} | tools={','.join(verified_tools)} | rag={len(rag_sources)}",
+                )
+
+                await emit(
+                    "done",
+                    {
+                        "message_id": asst_msg_id,
+                        "status": status_str,
+                        "route_path": route_path,
+                        "node_id": used_node_id,
+                        "node_name": used_node_name,
+                        "model_used": used_model,
+                        "provider_name": provider_name,
+                        "redaction_summary": redaction_counts,
+                        "scaling_applied": scaling_applied,
+                        "extracted_chars": extracted_chars_total,
+                        "extracted_tokens": extracted_tokens_total,
+                        "attached_files": attached_files_count,
+                        "verified_tools": verified_tools,
+                        "rag_sources": rag_sources,
+                        "ocr_confidence": min_ocr_conf,
+                        "ttft_ms": ttft_ms,
+                        "tokens_per_sec": tps,
+                        "prompt_tokens": decision.estimated_tokens,
+                        "completion_tokens": comp_tokens,
+                    },
+                )
+                await event_queue.put(None)
+
+        producer_task = asyncio.create_task(_producer())
+        try:
+            while True:
+                item = await event_queue.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
     return StreamingResponse(
         event_stream(),

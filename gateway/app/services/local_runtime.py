@@ -14,7 +14,7 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 import psutil
@@ -49,7 +49,10 @@ class LocalRuntimeManager:
         self.bin_dir = config.DATA_DIR / "bin"
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._load_lock = asyncio.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._log_fh: Any = None
+        self.log_path: Path = config.DATA_DIR / "llama-server.log"
         self.loaded_model: str = ""
         self.loaded_model_path: str = ""
         self.last_used_at: float = 0.0
@@ -550,11 +553,31 @@ class LocalRuntimeManager:
                 names.append(p.name)
         return names
 
+    def _read_log_tail(self, max_chars: int = 400) -> str:
+        try:
+            if self.log_path.exists():
+                data = self.log_path.read_text(encoding="utf-8", errors="replace").strip()
+                return data[-max_chars:] if len(data) > max_chars else data
+        except Exception:
+            pass
+        return ""
+
+    def _close_log_fh(self) -> None:
+        with self._lock:
+            fh = self._log_fh
+            self._log_fh = None
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
     def unload(self) -> bool:
         with self._lock:
             if self._proc is None:
                 self.loaded_model = ""
                 self.loaded_model_path = ""
+                self._close_log_fh()
                 return False
             proc = self._proc
             self._proc = None
@@ -568,6 +591,8 @@ class LocalRuntimeManager:
                 proc.kill()
             except Exception:
                 pass
+        finally:
+            self._close_log_fh()
         return True
 
     async def ensure_model_loaded(self, model_ref: str = "") -> str:
@@ -582,87 +607,128 @@ class LocalRuntimeManager:
                 "or import an existing .gguf file from your PC."
             )
 
-        with self._lock:
-            if self.is_llama_running() and self.loaded_model_path == str(model_path):
-                self.last_used_at = time.time()
-                return self.loaded_model
+        async with self._load_lock:
+            with self._lock:
+                if self.is_llama_running() and self.loaded_model_path == str(model_path):
+                    self.last_used_at = time.time()
+                    return self.loaded_model
 
-        self.unload()
-        binary = await self.ensure_llama_binary_async()
+            self.unload()
+            binary = await self.ensure_llama_binary_async()
 
-        hw = await asyncio.to_thread(self.detect_hardware)
-        with db_session() as conn:
-            policies = load_all_policies(conn)
-        ram_reserve = int(policies.get("ram_reserve_mb", 4096))
-        model_size_mb = max(500, int(model_path.stat().st_size // (1024 * 1024)))
-        plan = calculate_offload_plan(
-            vram_total_mb=int(hw.get("vram_total_mb") or 0),
-            vram_free_mb=int(hw.get("vram_free_mb") or 0),
-            ram_free_mb=int(hw.get("ram_free_mb") or 8192),
-            backend=hw.get("backend", "cpu"),  # type: ignore[arg-type]
-            model_size_mb=model_size_mb,
-            ram_reserve_mb=ram_reserve,
-        )
-
-        cmd = [
-            str(binary),
-            "-m",
-            str(model_path),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.llama_port),
-            "-c",
-            str(plan.ctx),
-            "-ngl",
-            str(plan.ngl),
-            "-t",
-            str(plan.threads),
-        ]
-        # Pass --mmproj automatically for Vision-capable GGUF models
-        try:
+            hw = await asyncio.to_thread(self.detect_hardware)
             with db_session() as conn:
-                mrow = conn.execute(
-                    "SELECT is_vision, mmproj_filename FROM models WHERE filename = ? LIMIT 1",
-                    (label_name,),
-                ).fetchone()
-            if mrow and mrow["is_vision"] and mrow["mmproj_filename"]:
-                mm_path = config.MODELS_CACHE_DIR / Path(mrow["mmproj_filename"]).name
-                if mm_path.exists():
-                    cmd.extend(["--mmproj", str(mm_path)])
-        except Exception:
-            pass
-        creation_flags = 0x08000000 if platform.system() == "Windows" else 0
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-        )
+                policies = load_all_policies(conn)
+            ram_reserve = int(policies.get("ram_reserve_mb", 4096))
+            model_size_mb = max(500, int(model_path.stat().st_size // (1024 * 1024)))
+            plan = calculate_offload_plan(
+                vram_total_mb=int(hw.get("vram_total_mb") or 0),
+                vram_free_mb=int(hw.get("vram_free_mb") or 0),
+                ram_free_mb=int(hw.get("ram_free_mb") or 8192),
+                backend=hw.get("backend", "cpu"),  # type: ignore[arg-type]
+                model_size_mb=model_size_mb,
+                ram_reserve_mb=ram_reserve,
+            )
 
-        with self._lock:
-            self._proc = proc
-            self.loaded_model = label_name
-            self.loaded_model_path = str(model_path)
-            self.last_used_at = time.time()
+            base_cmd = [
+                str(binary),
+                "-m",
+                str(model_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.llama_port),
+                "-c",
+                str(plan.ctx),
+                "-ngl",
+                str(plan.ngl),
+                "-t",
+                str(plan.threads),
+            ]
+            # Pass --mmproj automatically for Vision-capable GGUF models
+            try:
+                with db_session() as conn:
+                    mrow = conn.execute(
+                        "SELECT is_vision, mmproj_filename FROM models WHERE filename = ? LIMIT 1",
+                        (label_name,),
+                    ).fetchone()
+                if mrow and mrow["is_vision"] and mrow["mmproj_filename"]:
+                    mm_path = config.MODELS_CACHE_DIR / Path(mrow["mmproj_filename"]).name
+                    if mm_path.exists():
+                        base_cmd.extend(["--mmproj", str(mm_path)])
+            except Exception:
+                pass
 
-        deadline = time.time() + 90.0
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            while time.time() < deadline:
-                if proc.poll() is not None:
+            creation_flags = 0x08000000 if platform.system() == "Windows" else 0
+            # Try with flash-attn + reasoning-budget first, fallback cleanly for older llama-server binaries
+            cmd_variants = [
+                [*base_cmd, "-fa", "on", "--reasoning-budget", "512"],
+                base_cmd,
+            ]
+
+            last_exit_detail = ""
+            for variant_idx, cmd in enumerate(cmd_variants):
+                self._close_log_fh()
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_fh = self.log_path.open("wb")
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                    creationflags=creation_flags,
+                )
+
+                with self._lock:
+                    self._proc = proc
+                    self._log_fh = log_fh
+                    self.loaded_model = label_name
+                    self.loaded_model_path = str(model_path)
+                    self.last_used_at = time.time()
+
+                # Check early exit within 2s so unsupported flags fall back quickly
+                early_failed = False
+                for _ in range(4):
+                    await asyncio.sleep(0.5)
+                    if proc.poll() is not None:
+                        early_failed = True
+                        break
+                if early_failed:
+                    last_exit_detail = self._read_log_tail()
                     self.unload()
-                    raise RuntimeError("llama-server exited unexpectedly while loading the model.")
-                try:
-                    resp = await client.get(f"{self.base_url}/health")
-                    if resp.status_code == 200:
-                        self.last_used_at = time.time()
-                        return label_name
-                except Exception:
-                    pass
-                await asyncio.sleep(0.5)
+                    if variant_idx == 0:
+                        continue
+                    raise RuntimeError(
+                        f"llama-server exited unexpectedly while loading {label_name}."
+                        + (f" Log: {last_exit_detail}" if last_exit_detail else "")
+                    )
 
-        self.unload()
-        raise TimeoutError("Timed out waiting for local llama-server to become ready.")
+                deadline = time.time() + 90.0
+                async with httpx.AsyncClient(timeout=3.0) as client:
+                    while time.time() < deadline:
+                        if proc.poll() is not None:
+                            last_exit_detail = self._read_log_tail()
+                            self.unload()
+                            raise RuntimeError(
+                                f"llama-server exited unexpectedly while loading {label_name}."
+                                + (f" Log: {last_exit_detail}" if last_exit_detail else "")
+                            )
+                        try:
+                            resp = await client.get(f"{self.base_url}/health")
+                            if resp.status_code == 200:
+                                self.last_used_at = time.time()
+                                return label_name
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.5)
+
+                last_exit_detail = self._read_log_tail()
+                self.unload()
+                raise TimeoutError(
+                    "Timed out waiting for local llama-server to become ready."
+                    + (f" Log: {last_exit_detail}" if last_exit_detail else "")
+                )
+
+            raise RuntimeError(f"Could not start llama-server for {label_name}. {last_exit_detail}")
 
     async def stream_local_completion(
         self,
@@ -670,6 +736,7 @@ class LocalRuntimeManager:
         *,
         model_ref: str = "",
         temperature: float = 0.2,
+        on_status: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> AsyncIterator[str]:
         # Branch 1: Explicit Ollama model
         if model_ref.startswith("ollama:"):
@@ -723,6 +790,7 @@ class LocalRuntimeManager:
                     messages,
                     model_ref=ollama_models[0]["slug"],
                     temperature=temperature,
+                    on_status=on_status,
                 ):
                     yield tok
                 return
@@ -731,15 +799,23 @@ class LocalRuntimeManager:
                 "Qwen 2.5 1.5B أو إضافة ملف .gguf من جهازك، وبعدها تقدر تسولف محلياً فوراً."
             )
 
+        if not (self.is_llama_running() and self.loaded_model_path == str(gguf_path)):
+            if on_status is not None:
+                await on_status("local_loading", f"Loading {gguf_path.name} into GPU memory...")
+
         await self.ensure_model_loaded(model_ref or str(gguf_path))
         self.active_jobs += 1
         started = time.perf_counter()
         emitted = 0
+        reasoning_buf: list[str] = []
+        notified_thinking = False
         payload = {
             "model": self.loaded_model,
             "messages": messages,
             "temperature": temperature,
             "repeat_penalty": 1.1,
+            "max_tokens": 4096,
+            "chat_template_kwargs": {"enable_thinking": False},
             "stream": True,
         }
         try:
@@ -747,7 +823,7 @@ class LocalRuntimeManager:
                 async with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=payload) as resp:
                     if resp.status_code >= 400:
                         body = await resp.aread()
-                        raise RuntimeError(f"llama-server error ({resp.status_code}): {body.decode('utf-8', 'replace')[:200]}")
+                        raise RuntimeError(f"llama-server error ({resp.status_code}): {body.decode('utf-8', 'replace')[:260]}")
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -765,6 +841,18 @@ class LocalRuntimeManager:
                             if content:
                                 emitted += 1
                                 yield content
+                            else:
+                                r_chunk = delta.get("reasoning_content")
+                                if r_chunk:
+                                    reasoning_buf.append(r_chunk)
+                                    if not notified_thinking and on_status is not None:
+                                        notified_thinking = True
+                                        await on_status("thinking", "Model is reasoning...")
+            if emitted == 0 and reasoning_buf:
+                fallback_text = "".join(reasoning_buf).strip()
+                if fallback_text:
+                    emitted = len(fallback_text.split())
+                    yield fallback_text
         finally:
             elapsed = max(0.05, time.perf_counter() - started)
             if emitted > 0:
@@ -796,7 +884,7 @@ class LocalRuntimeManager:
                         transport = 'local', gpu_name = ?, gpu_vendor = ?, backend = ?,
                         vram_total_mb = ?, vram_free_mb = ?, ram_total_mb = ?, ram_free_mb = ?,
                         cpu_percent = ?, disk_free_gb = ?, idle_seconds = 999,
-                        status = ?, loaded_model = ?, recommended_ngl = ?, recommended_ctx = ?,
+                        status = ?, active_jobs = ?, loaded_model = ?, recommended_ngl = ?, recommended_ctx = ?,
                         tokens_per_sec_avg = CASE WHEN ? > 0 THEN ? ELSE tokens_per_sec_avg END,
                         auto_unload_minutes = ?, last_heartbeat_at = ?
                     WHERE id = ?
@@ -816,6 +904,7 @@ class LocalRuntimeManager:
                         float(hw.get("cpu_percent") or 0.0),
                         float(hw.get("disk_free_gb") or 0.0),
                         st,
+                        self.active_jobs,
                         loaded,
                         int(hw.get("recommended_ngl") or 0),
                         int(hw.get("recommended_ctx") or 4096),

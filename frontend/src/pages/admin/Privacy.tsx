@@ -93,6 +93,7 @@ export const AdminPrivacy: React.FC = () => {
     ["phone", "Saudi Phones +966/05 ([PHONE_n])"],
     ["email", "Email Addresses ([EMAIL_n])"],
     ["org", "Arabic & EN Companies ([ORG_n])"],
+    ["person", "Labeled Person Names ([PERSON_n])"],
     ["custom_terms", "Custom Confidential Terms ([TERM_n])"],
     ["financial_scaling", "Financial Linear Scaling ([AMT:...])"],
   ];

@@ -27,6 +27,8 @@ class LlamaServerManager:
         self.ram_reserve_mb = ram_reserve_mb
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._log_fh = None
+        self.log_path: Path = BIN_DIR.parent / "llama-server.log"
         self.loaded_model: str = ""
         self.last_used_at: float = 0.0
         self.active_jobs: int = 0
@@ -73,10 +75,30 @@ class LlamaServerManager:
             if free_ram_mb < 2500 or idle_elapsed >= timeout_sec:
                 self.unload()
 
+    def _close_log_fh(self) -> None:
+        with self._lock:
+            fh = self._log_fh
+            self._log_fh = None
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def _read_log_tail(self, max_chars: int = 400) -> str:
+        try:
+            if self.log_path.exists():
+                data = self.log_path.read_text(encoding="utf-8", errors="replace").strip()
+                return data[-max_chars:] if len(data) > max_chars else data
+        except Exception:
+            pass
+        return ""
+
     def unload(self) -> bool:
         with self._lock:
             if self._proc is None:
                 self.loaded_model = ""
+                self._close_log_fh()
                 return False
             proc = self._proc
             self._proc = None
@@ -89,6 +111,8 @@ class LlamaServerManager:
                 proc.kill()
             except Exception:
                 pass
+        finally:
+            self._close_log_fh()
         return True
 
     async def ensure_loaded(
@@ -130,7 +154,7 @@ class LlamaServerManager:
         )
 
         # Strictly bound to 127.0.0.1 inside the worker laptop
-        cmd = [
+        base_cmd = [
             str(binary),
             "-m",
             str(model_path),
@@ -152,37 +176,72 @@ class LlamaServerManager:
         ]
         for mm in mmproj_candidates:
             if "vl" in model_path.name.lower() and mm.exists():
-                cmd.extend(["--mmproj", str(mm)])
+                base_cmd.extend(["--mmproj", str(mm)])
                 break
 
         creation_flags = 0x08000000 if platform.system() == "Windows" else 0  # CREATE_NO_WINDOW
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-        )
+        cmd_variants = [
+            [*base_cmd, "-fa", "on", "--reasoning-budget", "512"],
+            base_cmd,
+        ]
+        last_log = ""
+        for variant_idx, cmd in enumerate(cmd_variants):
+            self._close_log_fh()
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = self.log_path.open("wb")
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=log_fh,
+                creationflags=creation_flags,
+            )
 
-        with self._lock:
-            self._proc = proc
-            self.loaded_model = safe_name
-            self.last_used_at = time.time()
+            with self._lock:
+                self._proc = proc
+                self._log_fh = log_fh
+                self.loaded_model = safe_name
+                self.last_used_at = time.time()
 
-        # Health-poll 127.0.0.1:<port>/health
-        deadline = time.time() + 90.0
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    self.unload()
-                    raise RuntimeError("llama-server exited prematurely during model load.")
-                try:
-                    resp = await client.get(f"{self.base_url}/health")
-                    if resp.status_code == 200:
-                        self.last_used_at = time.time()
-                        return safe_name
-                except Exception:
-                    pass
+            early_failed = False
+            for _ in range(4):
                 await asyncio.sleep(0.5)
+                if proc.poll() is not None:
+                    early_failed = True
+                    break
+            if early_failed:
+                last_log = self._read_log_tail()
+                self.unload()
+                if variant_idx == 0:
+                    continue
+                raise RuntimeError(
+                    "llama-server exited prematurely during model load."
+                    + (f" Log: {last_log}" if last_log else "")
+                )
 
-        self.unload()
-        raise TimeoutError("Timed out waiting for llama-server /health to become ready.")
+            # Health-poll 127.0.0.1:<port>/health
+            deadline = time.time() + 90.0
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        last_log = self._read_log_tail()
+                        self.unload()
+                        raise RuntimeError(
+                            "llama-server exited prematurely during model load."
+                            + (f" Log: {last_log}" if last_log else "")
+                        )
+                    try:
+                        resp = await client.get(f"{self.base_url}/health")
+                        if resp.status_code == 200:
+                            self.last_used_at = time.time()
+                            return safe_name
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.5)
+
+            last_log = self._read_log_tail()
+            self.unload()
+            raise TimeoutError(
+                "Timed out waiting for llama-server /health to become ready."
+                + (f" Log: {last_log}" if last_log else "")
+            )
+        raise RuntimeError(f"Could not start llama-server. {last_log}")

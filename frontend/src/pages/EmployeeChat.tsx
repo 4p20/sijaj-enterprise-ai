@@ -53,6 +53,7 @@ const RedactionReceipt: React.FC<{
   verifiedTools?: string[];
   ragSources?: string[];
   ocrConfidence?: number | null;
+  maskedPreview?: string;
   promptTokens?: number;
 }> = ({
   summary,
@@ -67,6 +68,7 @@ const RedactionReceipt: React.FC<{
   verifiedTools,
   ragSources,
   ocrConfidence,
+  maskedPreview,
   promptTokens,
 }) => {
   const { t } = useApp();
@@ -75,7 +77,7 @@ const RedactionReceipt: React.FC<{
   const hasDoc = Boolean((extractedChars && extractedChars > 0) || (attachedFiles && attachedFiles > 0));
   const hasTools = Boolean(verifiedTools && verifiedTools.length > 0);
   const hasRag = Boolean(ragSources && ragSources.length > 0);
-  if (!routePath && entries.length === 0 && !hasDoc && !hasTools && !hasRag) return null;
+  if (!routePath && entries.length === 0 && !hasDoc && !hasTools && !hasRag && !maskedPreview) return null;
 
   const total = entries.reduce((acc, [, v]) => acc + v, 0);
   const sig = routeSignalStyle(routePath);
@@ -126,6 +128,11 @@ const RedactionReceipt: React.FC<{
           {(entries.length > 0 || routePath === "MASKED_CLOUD_PROXY") && (
             <span className="text-[#10B981] bg-[rgba(16,185,129,0.10)] border border-[#10B981]/30 px-1.5 py-0.2 rounded text-[10px]">
               {t("zeroRawLeaks")}
+            </span>
+          )}
+          {maskedPreview && (
+            <span className="text-[#F59E0B] bg-[rgba(245,158,11,0.10)] border border-[#F59E0B]/30 px-1.5 py-0.2 rounded text-[10px]">
+              {t("inspectMaskedProof")}
             </span>
           )}
         </span>
@@ -183,6 +190,19 @@ const RedactionReceipt: React.FC<{
               )}
             </div>
           )}
+          {maskedPreview && (
+            <div className="pt-1 space-y-1">
+              <div className="text-[10px] uppercase tracking-wide text-[#F59E0B]">
+                {t("maskedOutboundProof")}
+              </div>
+              <pre
+                dir="auto"
+                className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded border border-[#F59E0B]/30 bg-inputbg p-2.5 text-[10px] leading-relaxed text-txtsecondary"
+              >
+                {maskedPreview}
+              </pre>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -226,6 +246,8 @@ export const EmployeeChat: React.FC = () => {
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [previewRoute, setPreviewRoute] = useState<RouteDecision | null>(null);
   const [streaming, setStreaming] = useState(false);
+  const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
+  const [streamStatus, setStreamStatus] = useState<string>("");
   const [activeRoute, setActiveRoute] = useState<string | undefined>(undefined);
   const [lastTtft, setLastTtft] = useState<number>(0);
   const [lastTps, setLastTps] = useState<number>(0);
@@ -236,10 +258,11 @@ export const EmployeeChat: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const dragCounterRef = useRef(0);
-  // CRITICAL FIX for "First Message Does Nothing" race condition:
   // Prevent useEffect([activeConvId]) from wiping optimistic messages or aborting stream
-  // when a brand-new conversation is created right inside handleSend().
+  // when a brand-new conversation is created inside handleSend() or under StrictMode.
   const skipNextFetchConvIdRef = useRef<string | null>(null);
+  const activeStreamConvIdRef = useRef<string | null>(null);
+  const fetchSeqRef = useRef(0);
   const sendingRef = useRef(false);
 
   const cloudDisabledReason = telemetry?.global_airgap
@@ -284,10 +307,13 @@ export const EmployeeChat: React.FC = () => {
       setAvailableModels(opts);
       setHasLocalModel(opts.length > 0);
       setAvailableNodes(nodeList || []);
+      if (selectedNodeId && !(nodeList || []).some((n) => n.id === selectedNodeId)) {
+        setSelectedNodeId("");
+      }
     } catch {
       // silent background refresh
     }
-  }, []);
+  }, [selectedNodeId, setSelectedNodeId]);
 
   useEffect(() => {
     void loadConversations();
@@ -301,20 +327,30 @@ export const EmployeeChat: React.FC = () => {
       if (!sendingRef.current) setMessages([]);
       return;
     }
-    // Skip re-fetching history for the brand-new conversation currently streaming its first message
-    if (skipNextFetchConvIdRef.current === activeConvId) {
-      skipNextFetchConvIdRef.current = null;
+    // Skip re-fetching history while a brand-new or active conversation is streaming
+    if (
+      sendingRef.current ||
+      activeStreamConvIdRef.current === activeConvId ||
+      skipNextFetchConvIdRef.current === activeConvId
+    ) {
+      if (!sendingRef.current && skipNextFetchConvIdRef.current === activeConvId) {
+        skipNextFetchConvIdRef.current = null;
+      }
       return;
     }
-    if (sendingRef.current) {
-      return;
-    }
+    const seq = ++fetchSeqRef.current;
     let cancelled = false;
     apiRequest<ChatMessage[]>(`/api/v1/chat/conversations/${activeConvId}/messages`)
       .then((rows) => {
-        if (!cancelled && !sendingRef.current) setMessages(rows);
+        if (!cancelled && seq === fetchSeqRef.current && !sendingRef.current) {
+          setMessages(rows);
+        }
       })
-      .catch((err) => notify(err instanceof Error ? err.message : "Failed to load messages", "error"));
+      .catch((err) => {
+        if (!cancelled && seq === fetchSeqRef.current) {
+          notify(err instanceof Error ? err.message : "Failed to load messages", "error");
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -347,10 +383,27 @@ export const EmployeeChat: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [input, routingMode, attachments]);
 
-  const handleNewChat = () => {
-    if (streaming) abortRef.current?.abort();
+  const selectConversation = (id: string) => {
+    if (streaming || sendingRef.current) {
+      abortRef.current?.abort();
+    }
     sendingRef.current = false;
+    activeStreamConvIdRef.current = null;
     skipNextFetchConvIdRef.current = null;
+    setStreaming(false);
+    setStreamingMsgId(null);
+    setStreamStatus("");
+    setActiveConvId(id);
+  };
+
+  const handleNewChat = () => {
+    if (streaming || sendingRef.current) abortRef.current?.abort();
+    sendingRef.current = false;
+    activeStreamConvIdRef.current = null;
+    skipNextFetchConvIdRef.current = null;
+    setStreaming(false);
+    setStreamingMsgId(null);
+    setStreamStatus("");
     setActiveConvId(null);
     setMessages([]);
     setAttachments([]);
@@ -462,7 +515,11 @@ export const EmployeeChat: React.FC = () => {
 
   const handleSend = async () => {
     const prompt = input.trim();
-    if (!prompt || sendingRef.current || uploadingFiles) return;
+    if (!prompt || sendingRef.current) return;
+    if (uploadingFiles) {
+      notify(t("waitUploadFinish"), "warn");
+      return;
+    }
 
     if (routingMode === "cloud" && cloudDisabledReason) {
       notify(cloudDisabledReason, "warn");
@@ -471,7 +528,13 @@ export const EmployeeChat: React.FC = () => {
 
     sendingRef.current = true;
     setStreaming(true);
+    setStreamStatus(t("analyzing"));
     setQueuePos(0);
+
+    const usedAttachments = [...attachments];
+    const tempUserId = `tmp-u-${Date.now()}`;
+    const tempAsstId = `tmp-a-${Date.now()}`;
+    setStreamingMsgId(tempAsstId);
 
     let convId = activeConvId;
     if (!convId) {
@@ -481,21 +544,24 @@ export const EmployeeChat: React.FC = () => {
           body: JSON.stringify({ title: prompt.slice(0, 60) }),
         });
         convId = created.id;
-        // Mark this newly created conversation so the activeConvId effect does NOT wipe optimistic messages
+        // Guard against StrictMode/effect history refetch wiping the first optimistic messages
+        activeStreamConvIdRef.current = convId;
         skipNextFetchConvIdRef.current = convId;
         setActiveConvId(convId);
         setConversations((prev) => [created, ...prev]);
       } catch (err) {
         sendingRef.current = false;
+        activeStreamConvIdRef.current = null;
+        skipNextFetchConvIdRef.current = null;
         setStreaming(false);
+        setStreamingMsgId(null);
+        setStreamStatus("");
         notify(err instanceof Error ? err.message : "Failed to create conversation", "error");
         return;
       }
+    } else {
+      activeStreamConvIdRef.current = convId;
     }
-
-    const usedAttachments = [...attachments];
-    const tempUserId = `tmp-u-${Date.now()}`;
-    const tempAsstId = `tmp-a-${Date.now()}`;
 
     setInput("");
     setAttachments([]);
@@ -538,26 +604,41 @@ export const EmployeeChat: React.FC = () => {
         },
         {
           onMeta: (meta) => {
-            const rp = String(meta.route_path || "");
-            setActiveRoute(rp);
+            const rp = meta.route_path ? String(meta.route_path) : "";
+            if (rp) setActiveRoute(rp);
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === tempAsstId
                   ? {
                       ...m,
-                      route_path: rp,
+                      route_path: rp || m.route_path,
+                      provider_name:
+                        meta.provider_name !== undefined ? String(meta.provider_name || "") : m.provider_name,
+                      model_used: meta.model_used !== undefined ? String(meta.model_used || "") : m.model_used,
+                      scaling_applied:
+                        meta.scaling_applied !== undefined ? Boolean(meta.scaling_applied) : m.scaling_applied,
                       redaction_summary: (meta.pii_counts as Record<string, number>) || m.redaction_summary,
-                      extracted_chars: Number(meta.extracted_chars || 0),
-                      extracted_tokens: Number(meta.extracted_tokens || 0),
-                      attached_files: Number(meta.attached_files || 0),
-                      verified_tools: (meta.verified_tools as string[]) || [],
-                      rag_sources: (meta.rag_sources as string[]) || [],
-                      ocr_confidence: meta.ocr_confidence != null ? Number(meta.ocr_confidence) : null,
-                      prompt_tokens: Number(meta.estimated_tokens || 0),
+                      masked_preview:
+                        meta.masked_preview !== undefined ? String(meta.masked_preview || "") : m.masked_preview,
+                      extracted_chars:
+                        meta.extracted_chars !== undefined ? Number(meta.extracted_chars || 0) : m.extracted_chars,
+                      extracted_tokens:
+                        meta.extracted_tokens !== undefined ? Number(meta.extracted_tokens || 0) : m.extracted_tokens,
+                      attached_files:
+                        meta.attached_files !== undefined ? Number(meta.attached_files || 0) : m.attached_files,
+                      verified_tools: (meta.verified_tools as string[]) || m.verified_tools || [],
+                      rag_sources: (meta.rag_sources as string[]) || m.rag_sources || [],
+                      ocr_confidence:
+                        meta.ocr_confidence != null ? Number(meta.ocr_confidence) : m.ocr_confidence,
+                      prompt_tokens:
+                        meta.estimated_tokens !== undefined ? Number(meta.estimated_tokens || 0) : m.prompt_tokens,
                     }
                   : m
               )
             );
+          },
+          onStatus: (st) => {
+            if (st.message) setStreamStatus(st.message);
           },
           onNode: (nodeInfo) => {
             setQueuePos(0);
@@ -582,6 +663,7 @@ export const EmployeeChat: React.FC = () => {
           onDone: (done) => {
             const ttft = Number(done.ttft_ms || 0);
             const tps = Number(done.tokens_per_sec || 0);
+            const doneId = String(done.message_id || tempAsstId);
             setLastTtft(ttft);
             setLastTps(tps);
             setQueuePos(0);
@@ -591,7 +673,7 @@ export const EmployeeChat: React.FC = () => {
                 m.id === tempAsstId
                   ? {
                       ...m,
-                      id: String(done.message_id || tempAsstId),
+                      id: doneId,
                       route_path: String(done.route_path || m.route_path || ""),
                       node_name: String(done.node_name || m.node_name || ""),
                       provider_name: String(done.provider_name || m.provider_name || ""),
@@ -613,17 +695,46 @@ export const EmployeeChat: React.FC = () => {
             );
             void loadConversations();
           },
-          onError: (msg) => notify(msg, "error"),
+          onError: (msg) => {
+            notify(msg, "error");
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === tempAsstId
+                  ? { ...m, error_message: msg, content: m.content || msg }
+                  : m
+              )
+            );
+          },
         },
         controller.signal
       );
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        notify(err instanceof Error ? err.message : "Streaming error", "error");
+      if ((err as Error).name === "AbortError") {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === tempAsstId && !m.content
+              ? { ...m, error_message: t("stoppedByUser") }
+              : m
+          )
+        );
+      } else {
+        const msg = err instanceof Error ? err.message : "Streaming error";
+        notify(msg, "error");
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === tempAsstId
+              ? { ...m, error_message: msg, content: m.content || msg }
+              : m
+          )
+        );
       }
     } finally {
       sendingRef.current = false;
+      activeStreamConvIdRef.current = null;
+      skipNextFetchConvIdRef.current = null;
       setStreaming(false);
+      setStreamingMsgId(null);
+      setStreamStatus("");
       abortRef.current = null;
     }
   };
@@ -686,7 +797,7 @@ export const EmployeeChat: React.FC = () => {
             {filteredConvs.map((conv) => (
               <div
                 key={conv.id}
-                onClick={() => setActiveConvId(conv.id)}
+                onClick={() => selectConversation(conv.id)}
                 className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-md text-xs cursor-pointer ${
                   activeConvId === conv.id
                     ? "bg-elevated text-txtprimary border border-subtle"
@@ -929,8 +1040,14 @@ export const EmployeeChat: React.FC = () => {
                       {msg.role === "assistant" ? (
                         msg.content ? (
                           <MarkdownContent content={msg.content} />
+                        ) : streaming && msg.id === streamingMsgId ? (
+                          <span className="text-xs font-mono text-txtmuted animate-pulse">
+                            {streamStatus || t("analyzing")}
+                          </span>
                         ) : (
-                          <span className="text-xs font-mono text-txtmuted animate-pulse">Analyzing...</span>
+                          <span className="text-xs font-mono text-[#EF4444]">
+                            {msg.error_message || t("emptyResponseError")}
+                          </span>
                         )
                       ) : (
                         <p className="text-sm whitespace-pre-wrap leading-relaxed text-txtprimary">{msg.content}</p>
@@ -950,6 +1067,7 @@ export const EmployeeChat: React.FC = () => {
                           verifiedTools={msg.verified_tools}
                           ragSources={msg.rag_sources}
                           ocrConfidence={msg.ocr_confidence}
+                          maskedPreview={msg.masked_preview}
                           promptTokens={msg.prompt_tokens}
                         />
                       )}

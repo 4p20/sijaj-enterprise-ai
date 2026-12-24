@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Cloud, Plus, Trash2, Zap } from "lucide-react";
+import { CheckCircle2, Cloud, Pencil, Plus, Star, Trash2, Zap } from "lucide-react";
 import { apiRequest, CloudProvider } from "../../lib/api";
 import { useApp } from "../../store/appStore";
 
@@ -7,6 +7,7 @@ export const AdminProviders: React.FC = () => {
   const { t, notify } = useApp();
   const [providers, setProviders] = useState<CloudProvider[]>([]);
   const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
 
   const [name, setName] = useState("");
@@ -39,32 +40,82 @@ export const AdminProviders: React.FC = () => {
       setModelName("claude-3-5-sonnet-20241022");
     } else {
       setBaseUrl("https://generativelanguage.googleapis.com/v1beta");
-      setModelName("gemini-2.5-flash");
+      setModelName("gemini-3.5-flash-lite");
     }
   };
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const resetForm = () => {
+    setEditingId(null);
+    setName("");
+    setProviderType("openai_compatible");
+    setBaseUrl("https://api.openai.com/v1");
+    setModelName("gpt-4o-mini");
+    setApiKey("");
+    setIsDefault(true);
+  };
+
+  const startEdit = (p: CloudProvider) => {
+    setEditingId(p.id);
+    setName(p.name);
+    setProviderType(p.provider_type);
+    setBaseUrl(p.base_url);
+    setModelName(p.model_name);
+    setApiKey("");
+    setIsDefault(p.is_default);
+    setShowForm(true);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiRequest("/api/v1/admin/providers", {
-        method: "POST",
-        body: JSON.stringify({
+      if (editingId) {
+        const body: Record<string, unknown> = {
           name,
           provider_type: providerType,
           base_url: baseUrl,
           model_name: modelName,
-          api_key: apiKey,
           is_default: isDefault,
           is_enabled: true,
-        }),
-      });
+        };
+        if (apiKey.trim()) body.api_key = apiKey.trim();
+        await apiRequest(`/api/v1/admin/providers/${editingId}`, {
+          method: "PUT",
+          body: JSON.stringify(body),
+        });
+        notify("Provider updated", "success");
+      } else {
+        await apiRequest("/api/v1/admin/providers", {
+          method: "POST",
+          body: JSON.stringify({
+            name,
+            provider_type: providerType,
+            base_url: baseUrl,
+            model_name: modelName,
+            api_key: apiKey,
+            is_default: isDefault,
+            is_enabled: true,
+          }),
+        });
+        notify("Cloud provider encrypted and saved", "success");
+      }
       setShowForm(false);
-      setName("");
-      setApiKey("");
-      notify("Cloud provider encrypted and saved", "success");
+      resetForm();
       await loadProviders();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to save provider", "error");
+    }
+  };
+
+  const handleSetDefault = async (id: string) => {
+    try {
+      await apiRequest(`/api/v1/admin/providers/${id}`, {
+        method: "PUT",
+        body: JSON.stringify({ is_default: true, is_enabled: true }),
+      });
+      notify("Default provider updated", "success");
+      await loadProviders();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to set default", "error");
     }
   };
 
@@ -103,7 +154,14 @@ export const AdminProviders: React.FC = () => {
         </div>
         <button
           type="button"
-          onClick={() => setShowForm((v) => !v)}
+          onClick={() => {
+            if (showForm && editingId) {
+              resetForm();
+            } else {
+              if (!showForm) resetForm();
+              setShowForm((v) => !v);
+            }
+          }}
           className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md bg-ctabg text-ctatext"
         >
           <Plus size={14} strokeWidth={1.5} />
@@ -112,13 +170,14 @@ export const AdminProviders: React.FC = () => {
       </div>
 
       {showForm && (
-        <form onSubmit={handleCreate} className="bg-surface border border-subtle rounded-lg p-4 space-y-3">
+        <form onSubmit={handleSubmit} className="bg-surface border border-subtle rounded-lg p-4 space-y-3">
           <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-subtle text-[11px]">
             <span className="text-txtmuted font-mono uppercase">Quick Presets:</span>
             {[
               { label: "OpenAI", type: "openai_compatible" as const, url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
               { label: "Anthropic", type: "anthropic" as const, url: "https://api.anthropic.com", model: "claude-3-5-sonnet-20241022" },
-              { label: "Gemini", type: "gemini" as const, url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash" },
+              { label: "Gemini 3.5 Flash-Lite", type: "openai_compatible" as const, url: "https://generativelanguage.googleapis.com/v1beta/openai/", model: "gemini-3.5-flash-lite" },
+              { label: "Gemini 4 Hydrogen", type: "openai_compatible" as const, url: "https://generativelanguage.googleapis.com/v1beta/openai/", model: "gemini-4-hydrogen" },
               { label: t("kimiPreset"), type: "openai_compatible" as const, url: "https://api.moonshot.ai/v1", model: "moonshot-v1-auto" },
               { label: "DeepSeek API", type: "openai_compatible" as const, url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
             ].map((pr) => (
@@ -169,9 +228,9 @@ export const AdminProviders: React.FC = () => {
               className="px-3 py-2 text-xs font-mono rounded-md bg-inputbg border border-subtle"
             />
             <input
-              required
+              required={!editingId}
               type="password"
-              placeholder="API Key (Encrypted with Fernet on save)"
+              placeholder={editingId ? "API Key (leave blank to keep existing encrypted key)" : "API Key (Encrypted with Fernet on save)"}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
               className="md:col-span-2 px-3 py-2 text-xs font-mono rounded-md bg-inputbg border border-subtle"
@@ -182,9 +241,23 @@ export const AdminProviders: React.FC = () => {
               <input type="checkbox" checked={isDefault} onChange={(e) => setIsDefault(e.target.checked)} />
               <span>Set as default Cloud provider</span>
             </label>
-            <button type="submit" className="px-4 py-2 text-xs font-medium rounded-md bg-ctabg text-ctatext">
-              Encrypt & Save
-            </button>
+            <div className="flex items-center gap-2">
+              {editingId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowForm(false);
+                    resetForm();
+                  }}
+                  className="px-3 py-2 text-xs rounded-md border border-subtle bg-elevated text-txtsecondary"
+                >
+                  Cancel
+                </button>
+              )}
+              <button type="submit" className="px-4 py-2 text-xs font-medium rounded-md bg-ctabg text-ctatext">
+                {editingId ? t("saveChanges") : "Encrypt & Save"}
+              </button>
+            </div>
           </div>
         </form>
       )}
@@ -227,6 +300,26 @@ export const AdminProviders: React.FC = () => {
               </div>
 
               <div className="flex items-center gap-2">
+                {!p.is_default && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSetDefault(p.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-subtle bg-inputbg text-txtsecondary hover:text-txtprimary hover:border-strong"
+                    title={t("setDefaultProvider")}
+                  >
+                    <Star size={12} strokeWidth={1.5} />
+                    <span>{t("setDefault")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => startEdit(p)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-subtle bg-inputbg text-txtsecondary hover:text-txtprimary hover:border-strong"
+                  title={t("editProvider")}
+                >
+                  <Pencil size={12} strokeWidth={1.5} />
+                  <span>{t("editProvider")}</span>
+                </button>
                 <button
                   type="button"
                   disabled={testingId === p.id}

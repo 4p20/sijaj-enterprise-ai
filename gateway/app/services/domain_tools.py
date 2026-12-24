@@ -62,6 +62,8 @@ def calc_income_statement(branches: list[dict[str, Any]]) -> dict[str, Any]:
         payroll = _d(br.get("payroll"))
         units = _d(br.get("units"))
         total_costs = cogs + opex + payroll
+        if total_costs == _ZERO and br.get("total_costs") not in (None, ""):
+            total_costs = _d(br.get("total_costs"))
         gross_profit = rev - cogs
         net_profit = rev - total_costs
         gross_margin = (gross_profit / rev * _HUNDRED) if rev > _ZERO else _ZERO
@@ -89,7 +91,7 @@ def calc_income_statement(branches: list[dict[str, Any]]) -> dict[str, Any]:
             }
         )
 
-    total_costs = tot_cogs + tot_opex + tot_payroll
+    total_costs = sum((_d(r["total_costs"]) for r in rows), _ZERO)
     gross_profit = tot_rev - tot_cogs
     net_profit = tot_rev - total_costs
     gross_margin = (gross_profit / tot_rev * _HUNDRED) if tot_rev > _ZERO else _ZERO
@@ -429,16 +431,18 @@ def dispatch_tool(tool_name: str, params: dict[str, Any]) -> dict[str, Any]:
 
 def _parse_header_role(header: str) -> str | None:
     h = header.lower().strip()
-    if any(k in h for k in ("branch", "entity", "region", "city", "فرع", "الفرع", "منطقة", "المدينة")):
+    if any(k in h for k in ("اسم الفرع", "branch", "entity", "region", "city", "فرع", "الفرع", "منطقة", "المدينة", "الجهة", "جهه")):
         return "branch"
+    if any(k in h for k in ("إجمالي التكاليف", "اجمالي التكاليف", "التكاليف الكلية", "التكاليف الكليه", "total cost", "total costs")):
+        return "total_costs"
+    if any(k in h for k in ("opex", "operating exp", "operating", "مصروفات تشغيل", "تشغيلية", "تشغيليه", "مصاريف تشغيل", "مصروفات", "مصاريف")):
+        return "opex"
+    if any(k in h for k in ("payroll", "salary", "salaries", "wages", "مسير الرواتب", "مسير", "الرواتب", "رواتب", "أجور", "اجور")):
+        return "payroll"
     if any(k in h for k in ("revenue", "sales", "ايراد", "إيراد", "مبيعات")):
         return "revenue"
-    if any(k in h for k in ("cogs", "cost of goods", "تكلفة البضاعة", "تكلفه البضاعه", "تكلفة المبيعات")):
+    if any(k in h for k in ("cogs", "cost of goods", "تكلفة البضاعة", "تكلفه البضاعه", "تكلفة المبيعات", "تكلفة", "تكلفه", "مباشرة", "مباشره")):
         return "cogs"
-    if any(k in h for k in ("opex", "operating exp", "مصروفات تشغيل", "تشغيلية", "مصاريف تشغيل")):
-        return "opex"
-    if any(k in h for k in ("payroll", "salary", "salaries", "wages", "رواتب", "أجور", "اجور")):
-        return "payroll"
     if any(k in h for k in ("unit", "qty", "quantity", "وحدات", "كمية", "كميه")):
         return "units"
     return None
@@ -471,7 +475,7 @@ def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
             if role and role not in role_map.values():
                 role_map[idx] = role
         if "revenue" not in role_map.values() or not any(
-            r in role_map.values() for r in ("cogs", "opex", "payroll")
+            r in role_map.values() for r in ("cogs", "opex", "payroll", "total_costs")
         ):
             continue
 
@@ -489,7 +493,7 @@ def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
             if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("[Page "):
                 break
             rcells = _split_row_cells(rline)
-            if len(rcells) < 3:
+            if len(rcells) < 2:
                 if branches:
                     break
                 continue
@@ -498,9 +502,13 @@ def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
                 if col_idx < len(rcells):
                     row_dict[role] = rcells[col_idx]
             label = str(row_dict.get("branch") or "").strip().lower()
-            if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع"):
+            if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع", "الإجمالي الكلي", "الاجمالي الكلي"):
                 continue
-            if _d(row_dict.get("revenue")) > _ZERO or _d(row_dict.get("cogs")) > _ZERO:
+            if (
+                _d(row_dict.get("revenue")) > _ZERO
+                or _d(row_dict.get("cogs")) > _ZERO
+                or _d(row_dict.get("total_costs")) > _ZERO
+            ):
                 branches.append(row_dict)
         if branches:
             return branches
