@@ -14,6 +14,8 @@ import httpx
 from gateway.app import config
 from gateway.app.db import db_session, load_all_policies, utc_now_iso
 from gateway.app.security import decrypt_secret
+from gateway.app.services.local_runtime import SELF_NODE_ID, local_runtime
+from gateway.app.services.peer_bridge import ws_node_registry
 
 
 def _parse_iso(ts: str) -> float:
@@ -97,18 +99,24 @@ class ClusterScheduler:
     def refresh_stale_nodes(self) -> int:
         """Mark nodes whose last_heartbeat_at > NODE_OFFLINE_TIMEOUT_SECONDS as offline."""
         now_ts = time.time()
+        ws_alive = ws_node_registry.connected_ids()
         marked = 0
         with self._lock:
             with db_session() as conn:
                 rows = conn.execute(
-                    "SELECT id, last_heartbeat_at, status FROM nodes WHERE status != 'offline'"
+                    "SELECT id, last_heartbeat_at, status, transport FROM nodes WHERE status != 'offline'"
                 ).fetchall()
                 for row in rows:
+                    nid = row["id"]
+                    if nid == SELF_NODE_ID and local_runtime.is_enabled:
+                        continue
+                    if nid in ws_alive:
+                        continue
                     age = now_ts - _parse_iso(row["last_heartbeat_at"])
                     if age > config.NODE_OFFLINE_TIMEOUT_SECONDS:
                         conn.execute(
                             "UPDATE nodes SET status = 'offline', active_jobs = 0 WHERE id = ?",
-                            (row["id"],),
+                            (nid,),
                         )
                         marked += 1
         return marked
@@ -152,10 +160,11 @@ class ClusterScheduler:
         requested_model: str = "",
         exclude_node_ids: set[str] | None = None,
         min_model_ram_mb: int = 0,
+        preferred_node_id: str | None = None,
     ) -> dict[str, Any] | None:
         """
         Atomically pick the highest-scoring eligible online node and increment active_jobs.
-        Ensures concurrent prompts distribute across idle laptops cleanly.
+        Honors preferred_node_id if specified, online, and not drained.
         """
         self.refresh_stale_nodes()
         exclude = exclude_node_ids or set()
@@ -167,6 +176,21 @@ class ClusterScheduler:
                 rows = conn.execute(
                     "SELECT * FROM nodes WHERE status != 'offline' AND is_drained = 0"
                 ).fetchall()
+
+                # Honor explicit user-picked device (This PC / Friend's PC) when available
+                if preferred_node_id and preferred_node_id not in exclude:
+                    pref_row = next((r for r in rows if r["id"] == preferred_node_id), None)
+                    if pref_row is not None and int(pref_row["active_jobs"] or 0) < self.max_jobs_per_node:
+                        best_node = dict(pref_row)
+                        new_jobs = int(best_node["active_jobs"]) + 1
+                        conn.execute(
+                            "UPDATE nodes SET active_jobs = ?, status = 'inferring' WHERE id = ?",
+                            (new_jobs, best_node["id"]),
+                        )
+                        best_node["active_jobs"] = new_jobs
+                        best_node["status"] = "inferring"
+                        best_node["score"] = 999.0
+                        return best_node
 
                 scored: list[tuple[float, dict[str, Any]]] = []
                 for row in rows:
@@ -263,6 +287,7 @@ class ClusterScheduler:
         *,
         requested_model: str = "",
         exclude_node_ids: set[str] | None = None,
+        preferred_node_id: str | None = None,
         timeout_seconds: float = 90.0,
         on_queue_position=None,
     ) -> dict[str, Any] | None:
@@ -270,6 +295,7 @@ class ClusterScheduler:
         node = self.select_and_reserve_node(
             requested_model=requested_model,
             exclude_node_ids=exclude_node_ids,
+            preferred_node_id=preferred_node_id,
         )
         if node is not None:
             return node
@@ -297,6 +323,7 @@ class ClusterScheduler:
                     direct = self.select_and_reserve_node(
                         requested_model=requested_model,
                         exclude_node_ids=exclude_node_ids,
+                        preferred_node_id=preferred_node_id,
                     )
                     if direct is not None:
                         job.cancelled = True
@@ -346,7 +373,28 @@ async def stream_worker_completion(
     temperature: float = 0.2,
     timeout_seconds: float = 180.0,
 ) -> AsyncIterator[str]:
-    """Stream SSE token chunks from an authenticated LAN worker node."""
+    """Stream SSE token chunks from local runtime, WebSocket peer, or HTTP LAN worker node."""
+    transport = node.get("transport") or "http"
+    if transport == "local" or node.get("id") == SELF_NODE_ID:
+        async for chunk in local_runtime.stream_local_completion(
+            messages,
+            model_ref=model_filename,
+            temperature=temperature,
+        ):
+            yield chunk
+        return
+
+    if transport == "ws" or ws_node_registry.is_connected(node["id"]):
+        async for chunk in ws_node_registry.stream_ws_node_completion(
+            node["id"],
+            messages,
+            model_filename=model_filename,
+            temperature=temperature,
+            timeout_seconds=timeout_seconds,
+        ):
+            yield chunk
+        return
+
     url = f"http://{node['lan_ip']}:{node['worker_port']}/worker/chat/completions"
     headers = _get_node_auth_headers(node)
     payload = {

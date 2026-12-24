@@ -4,11 +4,25 @@ from fastapi import APIRouter, Query, Request, Response
 
 from gateway.app import config
 from gateway.app.services.worker_packager import (
+    build_full_app_zip_bytes,
     build_worker_zip_bytes,
     render_setup_worker_ps1,
 )
 
 router = APIRouter(prefix="/download", tags=["downloads"])
+
+
+@router.get("/app.zip")
+def download_full_app_zip() -> Response:
+    data = build_full_app_zip_bytes()
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="SIYAJ-Windows.zip"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/worker.zip")

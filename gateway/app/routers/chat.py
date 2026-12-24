@@ -52,13 +52,19 @@ def _get_default_cloud_provider(provider_id: str | None = None) -> dict[str, Any
 
 
 def _get_default_local_model(model_slug: str | None = None) -> str:
+    if model_slug and model_slug.startswith("ollama:"):
+        return model_slug
     with db_session() as conn:
         if model_slug:
-            row = conn.execute("SELECT filename FROM models WHERE slug = ?", (model_slug,)).fetchone()
+            row = conn.execute(
+                "SELECT filename FROM models WHERE slug = ? OR filename = ? LIMIT 1",
+                (model_slug, model_slug),
+            ).fetchone()
             if row:
                 return row["filename"]
+            return model_slug
         row = conn.execute(
-            "SELECT filename FROM models ORDER BY is_default_local DESC, is_cached DESC LIMIT 1"
+            "SELECT filename FROM models ORDER BY is_cached DESC, is_default_local DESC LIMIT 1"
         ).fetchone()
     return row["filename"] if row else ""
 
@@ -373,6 +379,7 @@ async def send_chat_message(
                     node = await scheduler.acquire_node_with_queue(
                         requested_model=requested_model,
                         exclude_node_ids=excluded_nodes,
+                        preferred_node_id=payload.preferred_node_id,
                         timeout_seconds=60.0,
                         on_queue_position=_on_q,
                     )
@@ -382,8 +389,9 @@ async def send_chat_message(
                     if node is None:
                         status_str = "error"
                         err_msg = (
-                            "No online LAN Worker laptop is currently available to process this local request. "
-                            "Pair a laptop in Admin → Fleet & Nodes (+ Add Laptop) to enable 100% Air-Gapped Local LAN inference."
+                            "No local model runner or LAN Worker laptop is currently online. "
+                            "Open Local Models (النماذج المحلية) to download/import a .gguf model on this PC, "
+                            "or Connect Devices (ربط الأجهزة) to pair a friend's laptop."
                         )
                         output_chunks.append(err_msg)
                         yield _sse_event("delta", {"text": err_msg})
@@ -391,7 +399,7 @@ async def send_chat_message(
 
                     used_node_id = node["id"]
                     used_node_name = node["display_name"]
-                    used_model = node.get("loaded_model") or requested_model or "local-gguf"
+                    used_model = requested_model or node.get("loaded_model") or "local-gguf"
                     yield _sse_event(
                         "node",
                         {

@@ -45,6 +45,7 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to install gateway requirements." }
 
 if (-not $SkipFrontend) {
     $FrontendDir = Join-Path $RepoRoot "frontend"
+    $DistIndex = Join-Path $FrontendDir "dist\index.html"
     $NodeCmd = Get-Command npm -ErrorAction SilentlyContinue
     if ($NodeCmd -and (Test-Path (Join-Path $FrontendDir "package.json"))) {
         Write-Host "[SIYAJ] Building React/Vite Frontend..."
@@ -59,6 +60,10 @@ if (-not $SkipFrontend) {
         } finally {
             Pop-Location
         }
+    } elseif (Test-Path $DistIndex) {
+        Write-Host "[SIYAJ] Pre-built frontend/dist detected (Node.js not required)." -ForegroundColor Green
+    } else {
+        Write-Host "[SIYAJ] Warning: Node.js/npm missing and frontend/dist not found." -ForegroundColor Yellow
     }
 }
 

@@ -3,7 +3,10 @@ import {
   ChevronDown,
   ChevronRight,
   Command,
+  Cpu,
+  Download,
   FileText,
+  HardDrive,
   Languages,
   LogOut,
   Menu,
@@ -17,6 +20,7 @@ import {
   Square,
   Sun,
   Trash2,
+  Wifi,
   X,
 } from "lucide-react";
 import {
@@ -82,8 +86,26 @@ const RedactionReceipt: React.FC<{
 };
 
 export const EmployeeChat: React.FC = () => {
-  const { user, lang, theme, toggleLang, toggleTheme, setMode, setCmdOpen, logout, notify, t } = useApp();
+  const {
+    user,
+    lang,
+    theme,
+    toggleLang,
+    toggleTheme,
+    setMode,
+    setCmdOpen,
+    logout,
+    notify,
+    selectedModel,
+    setSelectedModel,
+    selectedNodeId,
+    setSelectedNodeId,
+    t,
+  } = useApp();
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [availableModels, setAvailableModels] = useState<Array<{ value: string; label: string }>>([]);
+  const [availableNodes, setAvailableNodes] = useState<Array<{ id: string; display_name: string; backend: string }>>([]);
+  const [hasLocalModel, setHasLocalModel] = useState(true);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -111,9 +133,38 @@ export const EmployeeChat: React.FC = () => {
     }
   }, [notify]);
 
+  const loadLocalChoices = useCallback(async () => {
+    try {
+      const [localSt, nodeList] = await Promise.all([
+        apiRequest<{
+          ollama_models: Array<{ name: string; slug: string }>;
+          models: Array<{ slug: string; filename: string; display_name: string; is_cached: boolean }>;
+        }>("/api/v1/local/status"),
+        apiRequest<Array<{ id: string; display_name: string; backend: string }>>("/api/v1/local/nodes"),
+      ]);
+      const opts: Array<{ value: string; label: string }> = [];
+      for (const m of localSt.models || []) {
+        if (m.is_cached) {
+          opts.push({ value: m.filename, label: m.display_name });
+        }
+      }
+      for (const om of localSt.ollama_models || []) {
+        opts.push({ value: om.slug, label: `Ollama · ${om.name}` });
+      }
+      setAvailableModels(opts);
+      setHasLocalModel(opts.length > 0);
+      setAvailableNodes(nodeList || []);
+    } catch {
+      // keep silent in background poll
+    }
+  }, []);
+
   useEffect(() => {
     void loadConversations();
-  }, [loadConversations]);
+    void loadLocalChoices();
+    const id = window.setInterval(() => void loadLocalChoices(), 8000);
+    return () => window.clearInterval(id);
+  }, [loadConversations, loadLocalChoices]);
 
   useEffect(() => {
     if (!activeConvId) {
@@ -270,6 +321,8 @@ export const EmployeeChat: React.FC = () => {
           content: prompt,
           force_local: forceLocal,
           attachment_ids: usedAttachments.map((a) => a.id),
+          model_slug: selectedModel || null,
+          preferred_node_id: selectedNodeId || null,
         },
         {
           onMeta: (meta) => {
@@ -407,6 +460,22 @@ export const EmployeeChat: React.FC = () => {
           </div>
 
           <div className="p-2.5 border-t border-subtle space-y-1.5">
+            <button
+              type="button"
+              onClick={() => setMode("models")}
+              className="w-full flex items-center gap-2 px-2.5 py-2 text-xs rounded-md border border-subtle bg-inputbg text-txtprimary hover:bg-elevated hover:border-strong"
+            >
+              <Cpu size={14} strokeWidth={1.5} className="text-[#10B981]" />
+              <span>{t("localModels")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("connect")}
+              className="w-full flex items-center gap-2 px-2.5 py-2 text-xs rounded-md border border-subtle bg-inputbg text-txtprimary hover:bg-elevated hover:border-strong"
+            >
+              <Wifi size={14} strokeWidth={1.5} className="text-[#3B82F6]" />
+              <span>{t("connectDevices")}</span>
+            </button>
             {user?.role === "admin" && (
               <button
                 type="button"
@@ -472,14 +541,51 @@ export const EmployeeChat: React.FC = () => {
               {conversations.find((c) => c.id === activeConvId)?.title || t("brandSub")}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setCmdOpen(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-subtle bg-surface text-[11px] font-mono text-txtmuted hover:text-txtprimary hover:border-strong"
-          >
-            <Command size={11} strokeWidth={1.5} />
-            <span>Ctrl+K</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <select
+              value={selectedModel}
+              onChange={(e) => {
+                if (e.target.value === "__OPEN_MODELS__") {
+                  setMode("models");
+                } else {
+                  setSelectedModel(e.target.value);
+                }
+              }}
+              className="max-w-[180px] px-2 py-1 rounded-md border border-subtle bg-surface text-[11px] font-mono text-txtprimary focus:outline-none focus:border-strong"
+              title="Model"
+            >
+              <option value="">{t("modelAuto")}</option>
+              {availableModels.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+              <option value="__OPEN_MODELS__">+ {t("openModelsCatalog")}</option>
+            </select>
+
+            <select
+              value={selectedNodeId}
+              onChange={(e) => setSelectedNodeId(e.target.value)}
+              className="max-w-[165px] px-2 py-1 rounded-md border border-subtle bg-surface text-[11px] font-mono text-txtprimary focus:outline-none focus:border-strong"
+              title="Device"
+            >
+              <option value="">{t("deviceAuto")}</option>
+              {availableNodes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.display_name} ({n.backend.toUpperCase()})
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-subtle bg-surface text-[11px] font-mono text-txtmuted hover:text-txtprimary hover:border-strong"
+            >
+              <Command size={11} strokeWidth={1.5} />
+              <span>Ctrl+K</span>
+            </button>
+          </div>
         </header>
 
         {/* 30px Live Telemetry Bar */}
@@ -499,6 +605,34 @@ export const EmployeeChat: React.FC = () => {
                 <p className="text-xs text-txtsecondary max-w-md mx-auto leading-relaxed">
                   {t("emptyWorkspaceDesc")}
                 </p>
+                {!hasLocalModel && (
+                  <div className="pt-4 flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setMode("models")}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md bg-ctabg text-ctatext"
+                    >
+                      <Download size={13} strokeWidth={1.5} />
+                      <span>{t("quickStarterDownload")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode("models")}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs rounded-md border border-subtle bg-surface text-txtprimary hover:border-strong"
+                    >
+                      <HardDrive size={13} strokeWidth={1.5} />
+                      <span>{t("quickStarterImport")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode("connect")}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs rounded-md border border-subtle bg-surface text-txtprimary hover:border-strong"
+                    >
+                      <Wifi size={13} strokeWidth={1.5} />
+                      <span>{t("quickStarterConnect")}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               messages.map((msg) => {

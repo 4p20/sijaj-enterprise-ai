@@ -10,7 +10,7 @@ import {
 import { Lang, TranslationKey, translations } from "../lib/i18n";
 
 export type AdminSection = "overview" | "fleet" | "models" | "privacy" | "providers" | "audit";
-export type AppMode = "chat" | "admin";
+export type AppMode = "chat" | "models" | "connect" | "admin";
 
 export interface ToastItem {
   id: string;
@@ -27,6 +27,10 @@ interface AppContextValue {
   mode: AppMode;
   adminSection: AdminSection;
   telemetry: TelemetrySnapshot | null;
+  selectedModel: string;
+  selectedNodeId: string;
+  setSelectedModel: (slug: string) => void;
+  setSelectedNodeId: (nodeId: string) => void;
   toasts: ToastItem[];
   cmdOpen: boolean;
   setCmdOpen: (open: boolean) => void;
@@ -55,7 +59,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [mode, setMode] = useState<AppMode>("chat");
   const [adminSection, setAdminSection] = useState<AdminSection>("overview");
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [selectedModel, setSelectedModel] = useState<string>(() => localStorage.getItem("sijaj_model") || "");
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(() => localStorage.getItem("sijaj_node_id") || "");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  useEffect(() => {
+    localStorage.setItem("sijaj_model", selectedModel);
+  }, [selectedModel]);
+
+  useEffect(() => {
+    localStorage.setItem("sijaj_node_id", selectedNodeId);
+  }, [selectedNodeId]);
   const [cmdOpen, setCmdOpen] = useState(false);
 
   useEffect(() => {
@@ -178,6 +192,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mode,
       adminSection,
       telemetry,
+      selectedModel,
+      selectedNodeId,
+      setSelectedModel,
+      setSelectedNodeId,
       toasts,
       cmdOpen,
       setCmdOpen,
@@ -201,6 +219,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mode,
       adminSection,
       telemetry,
+      selectedModel,
+      selectedNodeId,
       toasts,
       cmdOpen,
       toggleLang,

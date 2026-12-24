@@ -185,6 +185,7 @@ class ChatSendRequest(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
     provider_id: str | None = None
     model_slug: str | None = None
+    preferred_node_id: str | None = None
 
 
 class PreviewRouteRequest(BaseModel):
@@ -211,3 +212,23 @@ class RouteDecision(BaseModel):
     local_nodes_online: int
     cloud_provider_ready: bool
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ImportModelPathRequest(BaseModel):
+    file_path: str = Field(min_length=3, max_length=1000)
+    display_name: str = Field(default="", max_length=160)
+
+
+class LocalModelLoadRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=300)
+
+
+class OllamaPullRequest(BaseModel):
+    model_name: str = Field(min_length=1, max_length=200)
+
+
+class PeerConnectRequest(BaseModel):
+    invite: str = Field(default="", max_length=500)
+    gateway_url: str = Field(default="", max_length=400)
+    pair_code: str = Field(default="", max_length=12)
+    display_name: str = Field(default="", max_length=120)

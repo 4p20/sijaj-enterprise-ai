@@ -256,6 +256,8 @@ export async function streamChatMessage(
     content: string;
     force_local: boolean;
     attachment_ids: string[];
+    model_slug?: string | null;
+    preferred_node_id?: string | null;
   },
   handlers: StreamHandlers,
   signal?: AbortSignal

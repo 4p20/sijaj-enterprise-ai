@@ -11,9 +11,12 @@ from fastapi.staticfiles import StaticFiles
 
 from gateway.app import config
 from gateway.app.db import init_db
-from gateway.app.routers import admin, auth, chat, downloads, nodes, telemetry
+from gateway.app.routers import admin, auth, chat, downloads, nodes, peers, telemetry
+from gateway.app.services.local_runtime import local_runtime
 from gateway.app.services.model_cache import sync_cache_flags
+from gateway.app.services.peer_bridge import peer_client
 from gateway.app.services.scheduler import scheduler
+from gateway.app.services.tunnel_manager import tunnel_manager
 
 
 async def _node_reaper_loop() -> None:
@@ -29,11 +32,16 @@ async def _node_reaper_loop() -> None:
 async def lifespan(_app: FastAPI):
     init_db()
     sync_cache_flags()
+    local_runtime.start_background_loop()
+    peer_client.restore_if_saved()
     reaper = asyncio.create_task(_node_reaper_loop())
     try:
         yield
     finally:
         reaper.cancel()
+        local_runtime.stop()
+        tunnel_manager.stop()
+        await peer_client.disconnect(clear_file=False)
 
 
 app = FastAPI(
@@ -57,6 +65,7 @@ app.include_router(nodes.router)
 app.include_router(chat.router)
 app.include_router(admin.router)
 app.include_router(downloads.router)
+app.include_router(peers.router)
 app.include_router(telemetry.router)
 
 

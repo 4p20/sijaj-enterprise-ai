@@ -75,3 +75,65 @@ def build_worker_zip_bytes(gateway_url: str, pair_code: str = "") -> bytes:
         zf.writestr("sijaj-worker/README.txt", readme_content.encode("utf-8"))
 
     return buf.getvalue()
+
+
+_APP_EXCLUDE_PARTS = {
+    "__pycache__",
+    ".venv",
+    ".venv-worker",
+    "node_modules",
+    "data",
+    "bin",
+    "models",
+    "uploads_tmp",
+    "models_cache",
+    ".git",
+    ".pytest_cache",
+}
+
+
+def build_full_app_zip_bytes() -> bytes:
+    """Package standalone SIYAJ Desktop App (gateway + worker + built frontend/dist + Start-SIYAJ.bat)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for top_name in ("gateway", "worker", "scripts"):
+            top_dir = config.REPO_ROOT / top_name
+            if not top_dir.exists():
+                continue
+            for file_path in top_dir.rglob("*"):
+                if not file_path.is_file():
+                    continue
+                rel = file_path.relative_to(config.REPO_ROOT)
+                if any(part in _APP_EXCLUDE_PARTS for part in rel.parts):
+                    continue
+                if file_path.suffix.lower() in (".pyc", ".db", ".db-wal", ".db-shm", ".gguf", ".log"):
+                    continue
+                if file_path.name in ("node_config.json", ".secret.key", ".jwt.key"):
+                    continue
+                zf.write(file_path, arcname=f"SIYAJ/{rel.as_posix()}")
+
+        if config.FRONTEND_DIST.exists():
+            for file_path in config.FRONTEND_DIST.rglob("*"):
+                if file_path.is_file():
+                    rel = file_path.relative_to(config.REPO_ROOT)
+                    zf.write(file_path, arcname=f"SIYAJ/{rel.as_posix()}")
+
+        start_bat = (
+            "@echo off\r\n"
+            "title SIYAJ — Enterprise Local AI Desktop\r\n"
+            "cd /d %~dp0\r\n"
+            'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\start-gateway.ps1"\r\n'
+        )
+        zf.writestr("SIYAJ/Start-SIYAJ.bat", start_bat.encode("utf-8"))
+
+        readme_txt = (
+            "SIYAJ (سياج) — Standalone Desktop App (Windows 10/11)\r\n"
+            "====================================================\r\n\r\n"
+            "1. Extract this folder anywhere (e.g. Desktop\\SIYAJ).\r\n"
+            "2. Double-click 'Start-SIYAJ.bat' (auto-installs Python if needed, creates shortcut, launches UI).\r\n"
+            "3. Open 'Local Models' to download Qwen 2.5 1.5B (fast starter) or import any .gguf file from your PC.\r\n"
+            "4. Open 'Connect Devices' to link two laptops over Wi-Fi OR via Free Internet Server (Cloudflare Tunnel).\r\n"
+        )
+        zf.writestr("SIYAJ/README-START.txt", readme_txt.encode("utf-8"))
+
+    return buf.getvalue()

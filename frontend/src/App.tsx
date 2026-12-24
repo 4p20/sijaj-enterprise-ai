@@ -6,6 +6,8 @@ import { CommandPalette } from "./components/ui/CommandPalette";
 import { SetupWizard } from "./pages/SetupWizard";
 import { LoginPage } from "./pages/LoginPage";
 import { EmployeeChat } from "./pages/EmployeeChat";
+import { LocalModelsPage } from "./pages/LocalModelsPage";
+import { ConnectDevicesPage } from "./pages/ConnectDevicesPage";
 import { AdminLayout } from "./components/layout/AdminLayout";
 import { SiyajLogo } from "./components/ui/SiyajLogo";
 
@@ -31,7 +33,15 @@ const AppShell: React.FC = () => {
 
   return (
     <>
-      {mode === "admin" && user.role === "admin" ? <AdminLayout /> : <EmployeeChat />}
+      {mode === "admin" && user.role === "admin" ? (
+        <AdminLayout />
+      ) : mode === "models" ? (
+        <LocalModelsPage />
+      ) : mode === "connect" ? (
+        <ConnectDevicesPage />
+      ) : (
+        <EmployeeChat />
+      )}
       <CommandPalette />
       <ToastContainer />
     </>

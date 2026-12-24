@@ -44,6 +44,22 @@ DEFAULT_POLICIES: dict[str, Any] = {
 
 DEFAULT_MODEL_CATALOG: list[dict[str, Any]] = [
     {
+        "slug": "qwen2.5-1.5b-instruct-q4_k_m",
+        "display_name": "Qwen 2.5 1.5B Instruct (Fast Starter · Q4_K_M)",
+        "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "quantization": "Q4_K_M",
+        "params_label": "1.5B",
+        "is_moe": 0,
+        "size_bytes": 1117320704,
+        "min_ram_gb": 4.0,
+        "min_vram_gb": 2.0,
+        "download_url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "sha256": "",
+        "is_cached": 0,
+        "is_default_local": 0,
+        "tier": "eco",
+    },
+    {
         "slug": "qwen2.5-3b-instruct-q4_k_m",
         "display_name": "Qwen 2.5 3B Instruct (Q4_K_M)",
         "filename": "qwen2.5-3b-instruct-q4_k_m.gguf",
@@ -62,14 +78,14 @@ DEFAULT_MODEL_CATALOG: list[dict[str, Any]] = [
     {
         "slug": "qwen2.5-7b-instruct-q4_k_m",
         "display_name": "Qwen 2.5 7B Instruct (Q4_K_M)",
-        "filename": "qwen2.5-7b-instruct-q4_k_m.gguf",
+        "filename": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
         "quantization": "Q4_K_M",
         "params_label": "7B",
         "is_moe": 0,
         "size_bytes": 4683073408,
         "min_ram_gb": 10.0,
         "min_vram_gb": 6.0,
-        "download_url": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
+        "download_url": "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
         "sha256": "",
         "is_cached": 0,
         "is_default_local": 0,
@@ -155,6 +171,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     worker_port INTEGER NOT NULL DEFAULT 7701,
     token_hash TEXT NOT NULL,
     token_encrypted TEXT NOT NULL DEFAULT '',
+    transport TEXT NOT NULL DEFAULT 'http',
     gpu_name TEXT DEFAULT 'CPU',
     gpu_vendor TEXT NOT NULL DEFAULT 'cpu' CHECK(gpu_vendor IN ('nvidia', 'amd', 'intel', 'cpu')),
     backend TEXT NOT NULL DEFAULT 'cpu' CHECK(backend IN ('cuda', 'vulkan', 'cpu')),
@@ -209,6 +226,7 @@ CREATE TABLE IF NOT EXISTS models (
     sha256 TEXT DEFAULT '',
     is_cached INTEGER NOT NULL DEFAULT 0,
     is_default_local INTEGER NOT NULL DEFAULT 0,
+    local_path TEXT DEFAULT '',
     tier TEXT NOT NULL DEFAULT 'balanced' CHECK(tier IN ('eco', 'balanced', 'reasoning'))
 );
 
@@ -301,6 +319,21 @@ def init_db(db_path: Path | None = None) -> None:
     with _DB_LOCK:
         with db_session(db_path) as conn:
             conn.executescript(SCHEMA_SQL)
+            # Idempotent migrations for existing databases
+            node_cols = {row["name"] for row in conn.execute("PRAGMA table_info(nodes)").fetchall()}
+            if "transport" not in node_cols:
+                conn.execute("ALTER TABLE nodes ADD COLUMN transport TEXT NOT NULL DEFAULT 'http'")
+            model_cols = {row["name"] for row in conn.execute("PRAGMA table_info(models)").fetchall()}
+            if "local_path" not in model_cols:
+                conn.execute("ALTER TABLE models ADD COLUMN local_path TEXT DEFAULT ''")
+            conn.execute(
+                """
+                UPDATE models
+                SET filename = 'Qwen2.5-7B-Instruct-Q4_K_M.gguf',
+                    download_url = 'https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf'
+                WHERE slug = 'qwen2.5-7b-instruct-q4_k_m' AND download_url LIKE '%00001-of-00002%'
+                """
+            )
             now = utc_now_iso()
             for key, value in DEFAULT_POLICIES.items():
                 conn.execute(

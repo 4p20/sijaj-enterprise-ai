@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 _TMP_DIR = Path(tempfile.mkdtemp(prefix="sijaj_test_"))
 os.environ["SIYAJ_DATA_DIR"] = str(_TMP_DIR)
 os.environ["SIYAJ_DB_PATH"] = str(_TMP_DIR / "test_sijaj.db")
+os.environ["SIYAJ_DISABLE_LOCAL_SELF"] = "1"
 
 from gateway.app.db import DEFAULT_POLICIES, db_session, init_db, utc_now_iso  # noqa: E402
 from gateway.app.main import app  # noqa: E402
@@ -299,3 +300,134 @@ def test_rbac_enforcement_and_worker_zip_packaging():
             ps1_body = zf.read("sijaj-worker/setup-worker.ps1").decode("utf-8")
             assert "http://192.168.1.50:7700" in ps1_body
             assert "654321" in ps1_body
+
+        # 7. Verify /download/app.zip full standalone Windows package
+        app_zip_resp = client.get("/download/app.zip")
+        assert app_zip_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(app_zip_resp.content)) as zf:
+            app_names = set(zf.namelist())
+            assert "SIYAJ/Start-SIYAJ.bat" in app_names
+            assert "SIYAJ/gateway/app/main.py" in app_names
+            assert "SIYAJ/scripts/start-gateway.ps1" in app_names
+
+
+def test_local_gguf_import_and_self_node_registration():
+    from gateway.app.services.local_runtime import SELF_NODE_ID, local_runtime
+
+    fake_gguf = _TMP_DIR / "sample-mini-q4_k_m.gguf"
+    fake_gguf.write_bytes(b"GGUF" + b"\x00" * 1024)
+
+    imported = local_runtime.import_local_gguf(str(fake_gguf), display_name="Sample Mini Q4")
+    assert imported["is_cached"] is True
+    assert imported["filename"] == "sample-mini-q4_k_m.gguf"
+    resolved, label = local_runtime.resolve_gguf_path("sample-mini-q4_k_m.gguf")
+    assert resolved is not None and resolved.exists()
+    assert label == "sample-mini-q4_k_m.gguf"
+
+    # Temporarily enable self node registration to verify local-self upsert
+    os.environ["SIYAJ_DISABLE_LOCAL_SELF"] = "0"
+    try:
+        local_runtime.register_and_heartbeat_self_node()
+        with db_session() as conn:
+            row = conn.execute("SELECT id, transport, status FROM nodes WHERE id = ?", (SELF_NODE_ID,)).fetchone()
+        assert row is not None
+        assert row["transport"] == "local"
+        assert row["status"] == "idle_ready"
+    finally:
+        os.environ["SIYAJ_DISABLE_LOCAL_SELF"] = "1"
+
+
+def test_websocket_peer_node_and_relay_room():
+    import json
+    import threading
+    import time
+
+    with TestClient(app) as client:
+        # Setup admin + pairing code + pair peer node
+        setup = client.post(
+            "/api/v1/auth/setup",
+            json={"username": "wsadmin", "display_name": "WS Admin", "password": "StrongPassword123!"},
+        )
+        assert setup.status_code == 201
+        admin_hdr = {"Authorization": f"Bearer {setup.json()['access_token']}"}
+
+        inv = client.post("/api/v1/peers/invite", headers=admin_hdr)
+        assert inv.status_code == 200
+        code = inv.json()["code"]
+        assert inv.json()["invite"].startswith("sijaj://")
+
+        paired = client.post(
+            "/api/v1/nodes/pair",
+            json={
+                "code": code,
+                "hostname": "Friend-PC",
+                "display_name": "Friend-Laptop",
+                "lan_ip": "10.0.0.5",
+                "worker_port": 7700,
+                "gpu_name": "RTX 4070",
+                "gpu_vendor": "nvidia",
+                "backend": "cuda",
+                "vram_total_mb": 12288,
+                "vram_free_mb": 11000,
+                "ram_total_mb": 32768,
+                "ram_free_mb": 24000,
+            },
+        )
+        assert paired.status_code == 200
+        node_id = paired.json()["node_id"]
+        node_token = paired.json()["node_token"]
+
+        # Connect WebSocket peer and serve a simulated streamed reply chunk back to host
+        from gateway.app.services.peer_bridge import ws_node_registry
+
+        with client.websocket_connect(
+            "/api/v1/nodes/ws",
+            headers={"X-Node-Id": node_id, "X-Node-Token": node_token},
+        ) as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "heartbeat",
+                        "gpu_name": "RTX 4070",
+                        "gpu_vendor": "nvidia",
+                        "backend": "cuda",
+                        "vram_total_mb": 12288,
+                        "vram_free_mb": 11000,
+                        "ram_total_mb": 32768,
+                        "ram_free_mb": 24000,
+                        "cpu_percent": 5.0,
+                        "disk_free_gb": 200.0,
+                        "idle_seconds": 999,
+                        "loaded_model": "qwen2.5-3b.gguf",
+                    }
+                )
+            )
+            time.sleep(0.1)
+            assert ws_node_registry.is_connected(node_id)
+
+            # Verify relay room forwards text between two peers cleanly
+            with client.websocket_connect("/api/v1/relay/ws/556677") as p1:
+                with client.websocket_connect("/api/v1/relay/ws/556677") as p2:
+                    p1.send_text("hello-from-peer-1")
+                    received = p2.receive_text()
+                    assert received == "hello-from-peer-1"
+
+            # Verify bidirectional WS streaming on the TestClient's own event loop
+            collected: list[str] = []
+
+            async def _run_host_stream():
+                async for ch in ws_node_registry.stream_ws_node_completion(
+                    node_id, [{"role": "user", "content": "hi"}], timeout_seconds=5.0
+                ):
+                    collected.append(ch)
+
+            assert client.portal is not None
+            future = client.portal.start_task_soon(_run_host_stream)
+            req_raw = ws.receive_text()
+            req = json.loads(req_raw)
+            assert req["type"] == "chat_request"
+            ws.send_text(json.dumps({"type": "chat_chunk", "request_id": req["request_id"], "text": "مرحبا "}))
+            ws.send_text(json.dumps({"type": "chat_chunk", "request_id": req["request_id"], "text": "سياج"}))
+            ws.send_text(json.dumps({"type": "chat_done", "request_id": req["request_id"]}))
+            future.result(timeout=5)
+            assert "".join(collected) == "مرحبا سياج"

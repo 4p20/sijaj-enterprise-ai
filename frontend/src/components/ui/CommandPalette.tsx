@@ -11,6 +11,7 @@ import {
   Server,
   Shield,
   Sun,
+  Wifi,
 } from "lucide-react";
 import { AdminSection, useApp } from "../../store/appStore";
 
@@ -25,6 +26,18 @@ export const CommandPalette: React.FC = () => {
         label: t("backToChat"),
         icon: <MessageSquare size={15} strokeWidth={1.5} />,
         run: () => setMode("chat"),
+      },
+      {
+        id: "models",
+        label: t("localModels"),
+        icon: <Cpu size={15} strokeWidth={1.5} />,
+        run: () => setMode("models"),
+      },
+      {
+        id: "connect",
+        label: t("connectDevices"),
+        icon: <Wifi size={15} strokeWidth={1.5} />,
+        run: () => setMode("connect"),
       },
       {
         id: "lang",
