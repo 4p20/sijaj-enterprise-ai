@@ -464,57 +464,83 @@ def _parse_vat_header_role(header: str) -> str | None:
 
 
 def _extract_vat_invoices(text: str) -> list[dict[str, Any]]:
-    """Detect Markdown/tabular VAT invoice tables and compute exact 15% Saudi VAT per row and total."""
+    """Detect Markdown/tabular VAT invoice tables (including multi-page splits) and compute exact 15% Saudi VAT."""
     lines = text.splitlines()
+    invoices: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    active_role_map: dict[int, str] | None = None
+    blanks_seen = 0
+
     for i, line in enumerate(lines):
-        cells = _split_row_cells(line)
-        if len(cells) < 2:
+        stripped = line.strip()
+        if not stripped:
+            blanks_seen += 1
+            if blanks_seen > 4 and active_role_map is not None:
+                active_role_map = None
             continue
+        blanks_seen = 0
+
+        if re.match(r"^[\s|:\-]+$", stripped) or re.match(r"^\[Page\s+\d+\]$", stripped, re.IGNORECASE) or re.match(r"^\[Extracted Table\s+\d+\]$", stripped, re.IGNORECASE):
+            continue
+        if stripped.startswith("</ATTACHED_DOCUMENT") or stripped.startswith("#"):
+            active_role_map = None
+            continue
+
+        cells = _split_row_cells(stripped)
+        if len(cells) < 2:
+            if active_role_map is not None and invoices:
+                active_role_map = None
+            continue
+
+        # Detect a VAT header row (either first time or repeated on page 2)
         role_map: dict[int, str] = {}
         for idx, cell in enumerate(cells):
             role = _parse_vat_header_role(cell)
             if role and role not in role_map.values():
                 role_map[idx] = role
-        if "subtotal" not in role_map.values() or not ("vat" in role_map.values() or "invoice_id" in role_map.values()):
+        is_vat_header = (
+            "subtotal" in role_map.values()
+            and ("vat" in role_map.values() or "invoice_id" in role_map.values())
+            and not re.search(r"\d,\d{3}", stripped)
+        )
+        if is_vat_header:
+            active_role_map = role_map
             continue
 
-        invoices: list[dict[str, Any]] = []
-        for j in range(i + 1, min(len(lines), i + 60)):
-            rline = lines[j].strip()
-            if not rline:
-                if invoices:
-                    break
+        if active_role_map is None:
+            continue
+
+        # If a non-VAT table header appears, close the active VAT table
+        if not re.search(r"\d", stripped):
+            branch_hits = sum(1 for c in cells if _parse_header_role(c) is not None)
+            if branch_hits >= 2:
+                active_role_map = None
+            continue
+
+        row_dict: dict[str, Any] = {}
+        for col_idx, role in active_role_map.items():
+            if col_idx < len(cells):
+                row_dict[role] = cells[col_idx]
+        inv_id = str(row_dict.get("invoice_id") or cells[0]).strip()
+        label = inv_id.lower()
+        if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع", "الإجمالي الكلي", "الاجمالي الكلي"):
+            continue
+        sub_val = _d(row_dict.get("subtotal"))
+        if sub_val > _ZERO:
+            dedup_key = f"{inv_id}:{sub_val}"
+            if dedup_key in seen_ids:
                 continue
-            if re.match(r"^[\s|:\-]+$", rline) or re.match(r"^\[Page\s+\d+\]$", rline, re.IGNORECASE):
-                continue
-            if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("#") or rline.startswith("[Extracted Table"):
-                break
-            rcells = _split_row_cells(rline)
-            if len(rcells) < 2:
-                if invoices:
-                    break
-                continue
-            row_dict: dict[str, Any] = {}
-            for col_idx, role in role_map.items():
-                if col_idx < len(rcells):
-                    row_dict[role] = rcells[col_idx]
-            label = str(row_dict.get("invoice_id") or rcells[0]).strip().lower()
-            if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع", "الإجمالي الكلي", "الاجمالي الكلي"):
-                continue
-            sub_val = _d(row_dict.get("subtotal"))
-            if sub_val > _ZERO:
-                calc = calc_saudi_vat(sub_val, rate=15, inclusive=False)
-                invoices.append(
-                    {
-                        "invoice_id": str(row_dict.get("invoice_id") or rcells[0]).strip(),
-                        "net_amount": calc["net_amount"],
-                        "vat_amount": calc["vat_amount"],
-                        "gross_total": calc["gross_total"],
-                    }
-                )
-        if invoices:
-            return invoices
-    return []
+            seen_ids.add(dedup_key)
+            calc = calc_saudi_vat(sub_val, rate=15, inclusive=False)
+            invoices.append(
+                {
+                    "invoice_id": inv_id,
+                    "net_amount": calc["net_amount"],
+                    "vat_amount": calc["vat_amount"],
+                    "gross_total": calc["gross_total"],
+                }
+            )
+    return invoices
 
 
 def _split_row_cells(line: str) -> list[str]:
@@ -560,19 +586,23 @@ def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
             if role_map[idx] in ("revenue", "cogs", "opex", "payroll", "total_costs", "units")
         ]
 
-        # Parse consecutive data rows (allowing blank lines and [Page N] breaks inside multi-page tables)
+        # Parse consecutive data rows (allowing blank lines, [Page N], and [Extracted Table N] breaks inside multi-page tables)
         branches: list[dict[str, Any]] = []
         blanks_seen = 0
-        for j in range(i + 1, min(len(lines), i + 80)):
+        for j in range(i + 1, min(len(lines), i + 120)):
             rline = lines[j].strip()
             if not rline:
                 blanks_seen += 1
-                if blanks_seen > 2 and branches:
+                if blanks_seen > 4 and branches:
                     break
                 continue
             blanks_seen = 0
-            # Skip Markdown separator lines |---|---| and page markers
-            if re.match(r"^[\s|:\-]+$", rline) or re.match(r"^\[Page\s+\d+\]$", rline, re.IGNORECASE):
+            # Skip Markdown separator lines |---|---|, page markers, and table continuation markers
+            if (
+                re.match(r"^[\s|:\-]+$", rline)
+                or re.match(r"^\[Page\s+\d+\]$", rline, re.IGNORECASE)
+                or re.match(r"^\[Extracted Table\s+\d+\]$", rline, re.IGNORECASE)
+            ):
                 continue
             if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("#"):
                 break
@@ -581,11 +611,22 @@ def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
                 if branches:
                     break
                 continue
-            # Stop cleanly if a new table header starts (e.g., Table 2 Payroll right after Table 1 Branches)
-            if branches and not re.search(r"\d", rline):
-                header_hits = sum(1 for c in rcells if _parse_header_role(c) is not None)
-                if header_hits >= 1 or len(rcells) >= 3:
-                    break
+            # Handle repeated branch header on page 2 vs a brand-new table header (e.g., VAT 15% / Payroll)
+            if branches:
+                has_large_amount = bool(re.search(r"\d,\d{3}|\b\d{4,}\b", rline))
+                if not has_large_amount:
+                    same_branch_hits = sum(1 for c in rcells if _parse_header_role(c) in ("revenue", "cogs", "opex"))
+                    if same_branch_hits >= 2:
+                        continue
+                    vat_header_hits = sum(1 for c in rcells if _parse_vat_header_role(c) is not None)
+                    if vat_header_hits >= 2:
+                        break
+                    if not re.search(r"\d", rline):
+                        header_hits = sum(
+                            1 for c in rcells if _parse_header_role(c) is not None or _parse_vat_header_role(c) is not None
+                        )
+                        if header_hits >= 1 or len(rcells) >= 3:
+                            break
             row_dict: dict[str, Any] = {}
             if len(rcells) >= len(cells):
                 for col_idx, role in role_map.items():
@@ -652,8 +693,18 @@ def format_verified_calculations_xml(
             f"{t['net_margin_pct']}% | {t['units']}"
         )
         lines.append(f"GROSS_PROFIT: {_fmt_money(t['gross_profit'], k_factor)} ({t['gross_margin_pct']}%)")
-        lines.append(f"TOP_BRANCH_BY_PROFIT: {stmt['top_branch_by_profit']}")
-        lines.append(f"TOP_BRANCH_BY_MARGIN: {stmt['top_branch_by_margin']}")
+        top_profit_row = max(stmt["branches"], key=lambda r: _d(r["net_profit"])) if stmt["branches"] else None
+        top_margin_row = max(stmt["branches"], key=lambda r: _d(r["net_margin_pct"])) if stmt["branches"] else None
+        if top_profit_row:
+            lines.append(
+                f"TOP_BRANCH_BY_PROFIT: {top_profit_row['branch']} ({_fmt_money(top_profit_row['net_profit'], k_factor)})"
+            )
+        else:
+            lines.append(f"TOP_BRANCH_BY_PROFIT: {stmt['top_branch_by_profit']}")
+        if top_margin_row:
+            lines.append(f"TOP_BRANCH_BY_MARGIN: {top_margin_row['branch']} ({top_margin_row['net_margin_pct']}%)")
+        else:
+            lines.append(f"TOP_BRANCH_BY_MARGIN: {stmt['top_branch_by_margin']}")
     vat_block = results.get("vat_invoices")
     if vat_block:
         lines.append("VAT_INVOICES (15% Saudi VAT):")

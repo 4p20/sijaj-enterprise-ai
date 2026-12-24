@@ -807,7 +807,12 @@ class LocalRuntimeManager:
                             "model": ollama_name,
                             "messages": messages,
                             "stream": True,
-                            "options": {"temperature": temperature},
+                            "options": {
+                                "temperature": temperature,
+                                "repeat_penalty": 1.12,
+                                "repeat_last_n": 128,
+                                "num_predict": 3072,
+                            },
                         },
                     ) as resp:
                         if resp.status_code >= 400:
@@ -873,8 +878,9 @@ class LocalRuntimeManager:
             "model": self.loaded_model,
             "messages": messages,
             "temperature": temperature,
-            "repeat_penalty": 1.1,
-            "max_tokens": 4096,
+            "repeat_penalty": 1.12,
+            "repeat_last_n": 128,
+            "max_tokens": 3072,
             "chat_template_kwargs": {"enable_thinking": False},
             "stream": True,
         }

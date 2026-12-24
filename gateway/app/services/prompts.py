@@ -48,10 +48,15 @@ def build_enterprise_system_prompt(
     if has_verified_math:
         parts.append(
             "VERIFIED PYTHON CALCULATIONS (GROUND TRUTH — COPY VERBATIM):\n"
-            "- Exact Decimal calculations are provided inside <VERIFIED_CALCULATIONS>...</VERIFIED_CALCULATIONS>.\n"
-            "- Copy those exact verified numbers verbatim into your tables and summary.\n"
-            "- NEVER recompute, subtract VAT instead of adding, round differently, or alter any verified figure."
+            "- Exact Decimal totals, branch rows, VAT invoice totals, and top-branch rankings are provided inside <VERIFIED_CALCULATIONS>...</VERIFIED_CALCULATIONS>.\n"
+            "- You MUST copy every single number, total, percentage, and ranking verbatim from <VERIFIED_CALCULATIONS>.\n"
+            "- NEVER do mental addition, NEVER recompute totals, NEVER subtract VAT instead of adding, and NEVER alter any verified figure."
         )
+
+    parts.append(
+        "OUTPUT DISCIPLINE:\n"
+        "- Present each requested table or section ONCE ONLY. NEVER repeat tables, invoice lists, or HR lists."
+    )
 
     if has_rag:
         parts.append(

@@ -39,6 +39,10 @@ _LOGICAL_LA_ALLOWLIST = {
 _KNOWN_REVERSED_TOKENS = {
     "ةكرش", "ةسسؤم", "ةعومجم", "ةئيه", "ةرازو", "ةرادإ", "ةرادا",
     "دلاخ", "روصنم", "دمحم", "ديعس", "دباع", "راصنأ", "ناصن",
+    "لصيف", "دعس", "يبرح", "يبرحلا", "دمحأ", "دمحا", "دومحم", "فيرش", "فيرشلا",
+    "ةراس", "دهف", "يرسود", "يرسودلا", "ناملس", "قراط", "رصان", "رمع", "يلع",
+    "ةرون", "ةمطاف", "هللادبع", "نمحرلادبع", "زيرعلادبع", "ديبع", "يميتعلا", "يبيتعلا",
+    "يماغلا", "يدماغلا", "ينارهزلا", "يطيبرلا", "يرمشلا", "يناحقلا", "يناطحقلا", "يرمعلا",
     "ىسرملا", "سرملا", "رحبلا", "جيلخلا", "لامشلا", "بونجلا", "ةيقرشلا", "ةيبرغلا",
     "ةضيب", "ةبيط", "راسملا", "تامدخلل", "تامدخلا", "ةيتسجوللا", "ةيلاملا",
     "ةبيارضلا", "تايلمعلا", "ةعانصلل", "ةراجتلل", "ةراجتلا", "ىطسولا", "ةميقلا",
@@ -94,9 +98,22 @@ def _is_reversed_arabic_token(tok: str) -> bool:
     # Detached reversed 'لل' at end of word (e.g., تامدخلل -> للخدمات, ةراجتلل -> للتجارة)
     if clean.endswith("لل") and len(clean) >= 4:
         return True
+    # Reversed hamza-alef initial letters (أحمد -> دمحأ, إبراهيم -> ميهاربإ, أميرة -> ةريمأ)
+    if clean.endswith(("أ", "إ", "آ")) and len(clean) >= 4 and clean not in ("يقرأ", "يبدأ", "ينشأ", "مرفأ", "ملجأ", "خطأ", "نبأ"):
+        return True
     # Reversed feminine plural ending 'ات' -> 'تا' at start (rarely starts logical business nouns like تامدخ, تايلمع, تاسسؤم)
     if clean.startswith(("تامد", "تاسس", "تايلم", "تاعوم", "تاراس", "تاعيب", "تايراد", "تافير", "تاير")):
         return True
+    return False
+
+
+def _has_visual_arabic_markers(text: str) -> bool:
+    if not text or not _HAS_ARABIC_RE.search(text):
+        return False
+    norm = unicodedata.normalize("NFKC", text)
+    for tok in re.findall(rf"[{_AR_CHAR}\u064B-\u065F\u0670]+", norm):
+        if _is_reversed_arabic_token(tok):
+            return True
     return False
 
 
@@ -127,11 +144,12 @@ def _should_reverse_arabic_span(ar_tokens: list[str]) -> bool:
     return False
 
 
-def fix_visual_arabic(text: str) -> str:
+def fix_visual_arabic(text: str, *, force_visual_rtl: bool = False) -> str:
     """Restore NFKC Arabic Presentation Forms and logical order for visual-order reversed PDF Arabic.
 
     Safe on already-logical Arabic: only flips contiguous Arabic runs exhibiting deterministic
-    visual-order markers (leading ة/ى, trailing reversed ال/لل, or known reversed business stems).
+    visual-order markers (leading ة/ى, trailing reversed ال/لل/أ/إ, or known reversed business/person stems),
+    or when `force_visual_rtl=True` is propagated from a visual-LTR table/page.
     Never reverses Latin words, numbers, or 24-character Saudi IBANs.
     """
     if not text:
@@ -160,10 +178,10 @@ def fix_visual_arabic(text: str) -> str:
         # Process pipe-delimited cells independently so table columns never mix
         if "|" in line:
             parts = line.split("|")
-            fixed_parts = [_fix_visual_arabic_segment(p) for p in parts]
+            fixed_parts = [_fix_visual_arabic_segment(p, force_visual_rtl=force_visual_rtl) for p in parts]
             out_lines.append("|".join(fixed_parts))
         else:
-            out_lines.append(_fix_visual_arabic_segment(line))
+            out_lines.append(_fix_visual_arabic_segment(line, force_visual_rtl=force_visual_rtl))
 
     result = "\n".join(out_lines)
     for key, val in iban_placeholders.items():
@@ -171,7 +189,7 @@ def fix_visual_arabic(text: str) -> str:
     return result
 
 
-def _fix_visual_arabic_segment(segment: str) -> str:
+def _fix_visual_arabic_segment(segment: str, *, force_visual_rtl: bool = False) -> str:
     if not _HAS_ARABIC_RE.search(segment):
         return segment
 
@@ -199,13 +217,17 @@ def _fix_visual_arabic_segment(segment: str) -> str:
             cur = [idx]
     spans.append(cur)
 
-    # Flip spans that contain visual-order reversal markers
-    # Copy list so edits are isolated per span
+    # Flip spans that contain visual-order reversal markers (or all spans when force_visual_rtl=True)
     new_tokens = list(tokens)
     for span in spans:
         words = [tokens[i] for i in span]
-        # Handle split fused reversed 'لل' + 'سرملا' cases cleanly
-        if _should_reverse_arabic_span(words):
+        # Avoid double-flipping a span that already looks strictly logical (starts with ال + ends with ة/ي)
+        already_logical = (
+            len(words) >= 1
+            and not any(_is_reversed_arabic_token(w) for w in words)
+            and any(_strip_diacritics(w).startswith("ال") and len(_strip_diacritics(w)) > 3 for w in words)
+        )
+        if _should_reverse_arabic_span(words) or (force_visual_rtl and not already_logical):
             reversed_words = [_reverse_arabic_token(w) for w in reversed(words)]
             for pos, new_w in zip(span, reversed_words):
                 new_tokens[pos] = new_w
@@ -260,12 +282,12 @@ def _should_reverse_table_columns(rows: list[list[str]]) -> bool:
     return False
 
 
-def _clean_pdf_cell(raw_cell: str | None) -> str:
+def _clean_pdf_cell(raw_cell: str | None, *, force_visual_rtl: bool = False) -> str:
     if raw_cell is None:
         return ""
     s = str(raw_cell).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     s = re.sub(r"[ \t]{2,}", " ", s).strip()
-    s = fix_visual_arabic(s)
+    s = fix_visual_arabic(s, force_visual_rtl=force_visual_rtl)
     s = normalize_arabic_digits(s)
     # Collapse spaces inside broken IBANs if any
     s = _IBAN_PROTECT_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)).upper(), s)
@@ -273,11 +295,21 @@ def _clean_pdf_cell(raw_cell: str | None) -> str:
 
 
 def _table_to_markdown(raw_table: list[list[str | None]]) -> str:
+    # Detect if this table uses visual-order reversed Arabic (>=2 reversed marker cells)
+    reversed_cell_hits = 0
+    for row in raw_table:
+        if not row:
+            continue
+        for c in row:
+            if c and _has_visual_arabic_markers(str(c)):
+                reversed_cell_hits += 1
+    force_rtl = reversed_cell_hits >= 2
+
     cleaned_rows: list[list[str]] = []
     for row in raw_table:
         if not row:
             continue
-        cells = [_clean_pdf_cell(c) for c in row]
+        cells = [_clean_pdf_cell(c, force_visual_rtl=force_rtl) for c in row]
         if any(c for c in cells):
             cleaned_rows.append(cells)
 

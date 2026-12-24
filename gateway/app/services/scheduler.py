@@ -403,7 +403,9 @@ async def stream_worker_completion(
         "model": model_filename or node.get("loaded_model") or "",
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": 4096,
+        "repeat_penalty": 1.12,
+        "repeat_last_n": 128,
+        "max_tokens": 3072,
         "chat_template_kwargs": {"enable_thinking": False},
         "stream": True,
     }
