@@ -476,7 +476,6 @@ async def send_chat_message(
                     else:
                         provider_name = provider["name"]
                         used_model = provider["model_name"]
-                        # Ephemeral leak-free preview sent ONLY over live SSE (never persisted to SQLite)
                         await emit(
                             "meta",
                             {
@@ -485,9 +484,28 @@ async def send_chat_message(
                                 "model_used": used_model,
                                 "pii_counts": redaction_counts,
                                 "scaling_applied": scaling_applied,
-                                "masked_preview": masked_current[:1500],
                             },
                         )
+                        is_admin = user.get("role") == "admin"
+                        include_outbound_preview = is_admin and bool(
+                            payload.debug_outbound_payload or policies.get("debug_outbound_payload", False)
+                        )
+                        receipt_event_data: dict[str, Any] = {
+                            "route_path": "MASKED_CLOUD_PROXY",
+                            "provider_name": provider_name,
+                            "model_used": used_model,
+                            "pii_counts": redaction_counts,
+                            "scaling_applied": scaling_applied,
+                        }
+                        if include_outbound_preview:
+                            parts: list[str] = []
+                            for hm in masked_messages:
+                                role_lbl = hm["role"].upper()
+                                parts.append(f"[{role_lbl}]\n{hm['content']}")
+                            parts.append(f"[USER]\n{masked_current}")
+                            # Ephemeral in-memory only — NEVER written to SQLite audit_logs or messages, never contains k
+                            receipt_event_data["outbound_masked_preview"] = "\n\n---\n\n".join(parts)[:50000]
+                        await emit("redaction_receipt", receipt_event_data)
                         await on_status(
                             "cloud_connecting",
                             f"Sending masked payload to {provider_name} ({used_model})...",

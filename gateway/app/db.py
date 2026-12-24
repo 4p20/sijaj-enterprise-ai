@@ -39,6 +39,7 @@ DEFAULT_POLICIES: dict[str, Any] = {
     },
     "custom_keywords": ["سري", "للغاية", "راتب", "عقد", "Confidential", "Salary"],
     "strict_sa_id_checksum": False,
+    "debug_outbound_payload": False,
 }
 
 

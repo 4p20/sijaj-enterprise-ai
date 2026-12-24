@@ -109,7 +109,7 @@ _PHONE_RE = re.compile(
 
 # 4. Saudi CR (Commercial Registration — context-labeled 10 digits, optional parenthetical alias)
 _CR_CONTEXT_RE = re.compile(
-    r"((?:سجل\s*تجاري|السجل\s*التجاري|رقم\s*السجل(?:\s*التجاري)?|C\.?R\.?(?:\s*No\.?|\s*Number)?|CR\s*#?)(?:\s*\([^)]{1,16}\))?\s*[:：\-]?\s*)(\d{10})(?!\d)",
+    r"((?:سجل\s*تجاري|السجل\s*التجاري|ب?رقم\s*(?:ال)?سجل(?:\s*التجاري)?|C\.?R\.?(?:\s*No\.?|\s*Number)?|CR\s*#?)(?:\s*\([^)]{1,16}\))?\s*[:：\-]?\s*)(\d{10})(?!\d)",
     re.IGNORECASE,
 )
 

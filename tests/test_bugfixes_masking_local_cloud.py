@@ -301,17 +301,21 @@ def test_masked_cloud_proxy_sse_preview_and_error_visibility():
                     "conversation_id": conv_id,
                     "content": "حلل شركة المرسى سجل تجاري (CR): 4030284910 بقيمة 4,000,000 ريال",
                     "routing_mode": "cloud",
+                    "debug_outbound_payload": True,
                 },
             )
         assert resp.status_code == 200
         evs = _parse_sse(resp.text)
         metas = [d for n, d in evs if n == "meta"]
+        receipts = [d for n, d in evs if n == "redaction_receipt"]
         deltas = [d["text"] for n, d in evs if n == "delta"]
         errs = [d["message"] for n, d in evs if n == "error"]
         done = [d for n, d in evs if n == "done"][-1]
 
-        assert any(m.get("masked_preview") for m in metas)
-        preview = next(m["masked_preview"] for m in metas if m.get("masked_preview"))
+        # Old meta preview removed; ephemeral proof now travels ONLY inside redaction_receipt
+        assert not any("masked_preview" in m for m in metas)
+        assert receipts and receipts[-1].get("outbound_masked_preview")
+        preview = receipts[-1]["outbound_masked_preview"]
         assert "4030284910" not in preview
         assert "4,000,000" not in preview
         assert "[CR_1]" in preview
@@ -321,11 +325,132 @@ def test_masked_cloud_proxy_sse_preview_and_error_visibility():
         assert done["status"] == "error"
         assert done["tokens_per_sec"] == 0.0
 
-        # Ensure audit logs and persisted messages NEVER contain masked_preview or k_factor
+        # Ensure audit logs and persisted messages NEVER contain outbound_masked_preview or raw secrets
         with db_session() as conn:
             audit_rows = [dict(r) for r in conn.execute("SELECT detail_safe FROM audit_logs").fetchall()]
             for ar in audit_rows:
                 assert "4030284910" not in ar["detail_safe"]
+                assert "outbound_masked_preview" not in ar["detail_safe"]
+            msg_rows = [dict(r) for r in conn.execute("SELECT attachments_json FROM messages WHERE role='assistant'").fetchall()]
+            for mr in msg_rows:
+                assert "outbound_masked_preview" not in (mr["attachments_json"] or "")
+
+
+def test_debug_outbound_payload_admin_only_and_off_by_default():
+    test_db = Path(os.environ["SIYAJ_DB_PATH"])
+    for p in (test_db, Path(str(test_db) + "-wal"), Path(str(test_db) + "-shm")):
+        p.unlink(missing_ok=True)
+    init_db(test_db)
+
+    async def _ok_stream(*args, **kwargs):
+        yield "تم التحليل لـ [ORG_1] برقم سجل [CR_1]."
+
+    with TestClient(app) as client:
+        setup_resp = client.post(
+            "/api/v1/auth/setup",
+            json={"username": "admin_dbg", "display_name": "Admin", "password": "StrongPassword123!"},
+        )
+        assert setup_resp.status_code == 201
+        admin_token = setup_resp.json()["access_token"]
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+        # Policy MUST be OFF by default
+        pol = client.get("/api/v1/admin/policies", headers=admin_headers).json()
+        assert pol.get("debug_outbound_payload") is False
+
+        client.post(
+            "/api/v1/admin/providers",
+            headers=admin_headers,
+            json={
+                "name": "dbg-cloud",
+                "provider_type": "openai_compatible",
+                "base_url": "https://api.example.com/v1",
+                "model_name": "gpt-test",
+                "api_key": "sk-test-secret-key-99999",
+                "is_default": True,
+                "is_enabled": True,
+            },
+        )
+
+        # Create an employee account
+        emp_create = client.post(
+            "/api/v1/admin/users",
+            headers=admin_headers,
+            json={
+                "username": "emp_dbg",
+                "display_name": "Employee",
+                "password": "EmployeePassword123!",
+                "role": "employee",
+            },
+        )
+        assert emp_create.status_code in (200, 201)
+        emp_login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "emp_dbg", "password": "EmployeePassword123!"},
+        )
+        assert emp_login.status_code == 200
+        emp_headers = {"Authorization": f"Bearer {emp_login.json()['access_token']}"}
+
+        admin_conv = client.post("/api/v1/chat/conversations", headers=admin_headers, json={"title": "A"}).json()["id"]
+        emp_conv = client.post("/api/v1/chat/conversations", headers=emp_headers, json={"title": "E"}).json()["id"]
+        sensitive_msg = "شركة المرسى سجل تجاري (CR): 4030284910 آيبان SA4420000001234567890123 مبلغ 4,000,000 ريال"
+
+        with patch("gateway.app.routers.chat.stream_cloud_completion", _ok_stream):
+            # 1. Admin with default OFF policy -> NO outbound_masked_preview
+            r1 = client.post(
+                "/api/v1/chat/send",
+                headers=admin_headers,
+                json={"conversation_id": admin_conv, "content": sensitive_msg, "routing_mode": "cloud"},
+            )
+            evs1 = _parse_sse(r1.text)
+            receipts1 = [d for n, d in evs1 if n == "redaction_receipt"]
+            assert receipts1 and "outbound_masked_preview" not in receipts1[-1]
+
+            # 2. Admin turns policy ON -> Admin DOES receive exact masked preview with 0 raw secrets & no k factor
+            upd = client.put(
+                "/api/v1/admin/policies",
+                headers=admin_headers,
+                json={"debug_outbound_payload": True},
+            )
+            assert upd.status_code == 200
+            assert upd.json()["debug_outbound_payload"] is True
+
+            r2 = client.post(
+                "/api/v1/chat/send",
+                headers=admin_headers,
+                json={"conversation_id": admin_conv, "content": sensitive_msg, "routing_mode": "cloud"},
+            )
+            evs2 = _parse_sse(r2.text)
+            receipts2 = [d for n, d in evs2 if n == "redaction_receipt"]
+            assert receipts2 and receipts2[-1].get("outbound_masked_preview")
+            prev2 = receipts2[-1]["outbound_masked_preview"]
+            assert "[CR_1]" in prev2 and "[IBAN_1]" in prev2 and "[AMT:" in prev2
+            assert "4030284910" not in prev2
+            assert "SA4420000001234567890123" not in prev2
+            assert "4,000,000" not in prev2
+            assert "k_factor" not in prev2
+
+            # 3. Employee sends debug_outbound_payload=True even while policy is ON -> NEVER receives preview!
+            r3 = client.post(
+                "/api/v1/chat/send",
+                headers=emp_headers,
+                json={
+                    "conversation_id": emp_conv,
+                    "content": sensitive_msg,
+                    "routing_mode": "cloud",
+                    "debug_outbound_payload": True,
+                },
+            )
+            evs3 = _parse_sse(r3.text)
+            assert not any("outbound_masked_preview" in d for _, d in evs3)
+
+        # Ensure NOTHING persisted to SQLite audit_logs or messages
+        with db_session() as conn:
+            for ar in conn.execute("SELECT detail_safe FROM audit_logs").fetchall():
+                assert "outbound_masked_preview" not in (ar["detail_safe"] or "")
+                assert "4030284910" not in (ar["detail_safe"] or "")
+            for mr in conn.execute("SELECT attachments_json FROM messages WHERE role='assistant'").fetchall():
+                assert "outbound_masked_preview" not in (mr["attachments_json"] or "")
 
 
 def test_scheduler_releases_node_on_cancellation():

@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Command,
+  Copy,
   Cpu,
   Download,
+  Eye,
   FileText,
   HardDrive,
   Languages,
@@ -53,7 +56,7 @@ const RedactionReceipt: React.FC<{
   verifiedTools?: string[];
   ragSources?: string[];
   ocrConfidence?: number | null;
-  maskedPreview?: string;
+  outboundMaskedPreview?: string;
   promptTokens?: number;
 }> = ({
   summary,
@@ -68,16 +71,30 @@ const RedactionReceipt: React.FC<{
   verifiedTools,
   ragSources,
   ocrConfidence,
-  maskedPreview,
+  outboundMaskedPreview,
   promptTokens,
 }) => {
-  const { t } = useApp();
+  const { user, t, notify } = useApp();
   const [open, setOpen] = useState(false);
+  const [payloadOpen, setPayloadOpen] = useState(false);
+  const [copiedPayload, setCopiedPayload] = useState(false);
+  const isAdmin = user?.role === "admin";
+  const showDebugPayload = isAdmin && Boolean(outboundMaskedPreview);
   const entries = Object.entries(summary || {}).filter(([, v]) => v > 0);
   const hasDoc = Boolean((extractedChars && extractedChars > 0) || (attachedFiles && attachedFiles > 0));
   const hasTools = Boolean(verifiedTools && verifiedTools.length > 0);
   const hasRag = Boolean(ragSources && ragSources.length > 0);
-  if (!routePath && entries.length === 0 && !hasDoc && !hasTools && !hasRag && !maskedPreview) return null;
+  if (!routePath && entries.length === 0 && !hasDoc && !hasTools && !hasRag && !showDebugPayload) return null;
+
+  const handleCopyPayload = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!outboundMaskedPreview) return;
+    void navigator.clipboard.writeText(outboundMaskedPreview).then(() => {
+      setCopiedPayload(true);
+      notify(t("copied"), "success");
+      window.setTimeout(() => setCopiedPayload(false), 1800);
+    });
+  };
 
   const total = entries.reduce((acc, [, v]) => acc + v, 0);
   const sig = routeSignalStyle(routePath);
@@ -130,9 +147,9 @@ const RedactionReceipt: React.FC<{
               {t("zeroRawLeaks")}
             </span>
           )}
-          {maskedPreview && (
-            <span className="text-[#F59E0B] bg-[rgba(245,158,11,0.10)] border border-[#F59E0B]/30 px-1.5 py-0.2 rounded text-[10px]">
-              {t("inspectMaskedProof")}
+          {showDebugPayload && (
+            <span className="text-txtsecondary bg-elevated border border-subtle px-1.5 py-0.2 rounded text-[10px]">
+              {t("debugBadge")}
             </span>
           )}
         </span>
@@ -190,17 +207,41 @@ const RedactionReceipt: React.FC<{
               )}
             </div>
           )}
-          {maskedPreview && (
-            <div className="pt-1 space-y-1">
-              <div className="text-[10px] uppercase tracking-wide text-[#F59E0B]">
-                {t("maskedOutboundProof")}
+          {showDebugPayload && outboundMaskedPreview && (
+            <div className="pt-1">
+              <div className="rounded border border-subtle bg-inputbg overflow-hidden">
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-elevated/60">
+                  <button
+                    type="button"
+                    onClick={() => setPayloadOpen((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-mono text-txtprimary hover:opacity-90"
+                  >
+                    <Eye size={12} strokeWidth={1.5} className="text-txtsecondary" />
+                    <span>{t("viewExactPayload")}</span>
+                    {payloadOpen ? (
+                      <ChevronDown size={12} strokeWidth={1.5} className="text-txtmuted" />
+                    ) : (
+                      <ChevronRight size={12} strokeWidth={1.5} className="text-txtmuted" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyPayload}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-subtle bg-surface text-[10px] font-mono text-txtsecondary hover:text-txtprimary hover:border-strong"
+                  >
+                    {copiedPayload ? <Check size={11} strokeWidth={1.5} /> : <Copy size={11} strokeWidth={1.5} />}
+                    <span>{copiedPayload ? t("copied") : t("copyPayload")}</span>
+                  </button>
+                </div>
+                {payloadOpen && (
+                  <pre
+                    dir="auto"
+                    className="max-h-80 overflow-auto whitespace-pre-wrap break-words p-3 bg-inputbg border-t border-subtle font-mono text-[11px] leading-relaxed text-txtsecondary"
+                  >
+                    {outboundMaskedPreview}
+                  </pre>
+                )}
               </div>
-              <pre
-                dir="auto"
-                className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded border border-[#F59E0B]/30 bg-inputbg p-2.5 text-[10px] leading-relaxed text-txtsecondary"
-              >
-                {maskedPreview}
-              </pre>
             </div>
           )}
         </div>
@@ -253,6 +294,32 @@ export const EmployeeChat: React.FC = () => {
   const [lastTps, setLastTps] = useState<number>(0);
   const [queuePos, setQueuePos] = useState<number>(0);
   const [dragActive, setDragActive] = useState(false);
+  const [debugOutbound, setDebugOutbound] = useState(false);
+
+  useEffect(() => {
+    if (user?.role !== "admin") {
+      setDebugOutbound(false);
+      return;
+    }
+    apiRequest<{ debug_outbound_payload?: boolean }>("/api/v1/admin/policies")
+      .then((pol) => setDebugOutbound(Boolean(pol.debug_outbound_payload)))
+      .catch(() => {});
+  }, [user?.role]);
+
+  const toggleDebugOutbound = async () => {
+    if (user?.role !== "admin") return;
+    const next = !debugOutbound;
+    setDebugOutbound(next);
+    try {
+      await apiRequest("/api/v1/admin/policies", {
+        method: "PUT",
+        body: JSON.stringify({ debug_outbound_payload: next }),
+      });
+    } catch (err) {
+      setDebugOutbound(!next);
+      notify(err instanceof Error ? err.message : "Failed to update debug toggle", "error");
+    }
+  };
 
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -601,6 +668,7 @@ export const EmployeeChat: React.FC = () => {
           attachment_ids: usedAttachments.map((a) => a.id),
           model_slug: selectedModel || null,
           preferred_node_id: selectedNodeId || null,
+          debug_outbound_payload: user?.role === "admin" ? debugOutbound : false,
         },
         {
           onMeta: (meta) => {
@@ -618,8 +686,6 @@ export const EmployeeChat: React.FC = () => {
                       scaling_applied:
                         meta.scaling_applied !== undefined ? Boolean(meta.scaling_applied) : m.scaling_applied,
                       redaction_summary: (meta.pii_counts as Record<string, number>) || m.redaction_summary,
-                      masked_preview:
-                        meta.masked_preview !== undefined ? String(meta.masked_preview || "") : m.masked_preview,
                       extracted_chars:
                         meta.extracted_chars !== undefined ? Number(meta.extracted_chars || 0) : m.extracted_chars,
                       extracted_tokens:
@@ -632,6 +698,28 @@ export const EmployeeChat: React.FC = () => {
                         meta.ocr_confidence != null ? Number(meta.ocr_confidence) : m.ocr_confidence,
                       prompt_tokens:
                         meta.estimated_tokens !== undefined ? Number(meta.estimated_tokens || 0) : m.prompt_tokens,
+                    }
+                  : m
+              )
+            );
+          },
+          onRedactionReceipt: (rcpt) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === tempAsstId
+                  ? {
+                      ...m,
+                      route_path: rcpt.route_path ? String(rcpt.route_path) : m.route_path,
+                      provider_name:
+                        rcpt.provider_name !== undefined ? String(rcpt.provider_name || "") : m.provider_name,
+                      model_used: rcpt.model_used !== undefined ? String(rcpt.model_used || "") : m.model_used,
+                      scaling_applied:
+                        rcpt.scaling_applied !== undefined ? Boolean(rcpt.scaling_applied) : m.scaling_applied,
+                      redaction_summary: (rcpt.pii_counts as Record<string, number>) || m.redaction_summary,
+                      outbound_masked_preview:
+                        typeof rcpt.outbound_masked_preview === "string"
+                          ? rcpt.outbound_masked_preview
+                          : m.outbound_masked_preview,
                     }
                   : m
               )
@@ -1067,7 +1155,7 @@ export const EmployeeChat: React.FC = () => {
                           verifiedTools={msg.verified_tools}
                           ragSources={msg.rag_sources}
                           ocrConfidence={msg.ocr_confidence}
-                          maskedPreview={msg.masked_preview}
+                          outboundMaskedPreview={msg.outbound_masked_preview}
                           promptTokens={msg.prompt_tokens}
                         />
                       )}
@@ -1194,6 +1282,23 @@ export const EmployeeChat: React.FC = () => {
                     <option value="logistics">{t("domainLogistics")}</option>
                     <option value="contracts">{t("domainContracts")}</option>
                   </select>
+
+                  {/* Admin-Only Debug Outbound Payload Toggle (OFF by default, never visible to employees) */}
+                  {user?.role === "admin" && (
+                    <button
+                      type="button"
+                      onClick={() => void toggleDebugOutbound()}
+                      title={t("debugOutboundDesc")}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-mono text-[10px] transition-colors ${
+                        debugOutbound
+                          ? "border-strong bg-elevated text-txtprimary"
+                          : "border-subtle bg-inputbg text-txtmuted hover:text-txtprimary hover:border-strong"
+                      }`}
+                    >
+                      <Eye size={11} strokeWidth={1.5} />
+                      <span>{t("debugOutboundToggle")}</span>
+                    </button>
+                  )}
 
                   {previewRoute && previewSig && (
                     <span

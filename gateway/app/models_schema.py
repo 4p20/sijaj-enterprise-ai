@@ -173,6 +173,7 @@ class PolicyUpdateRequest(BaseModel):
     pii_rules: dict[str, bool] | None = None
     custom_keywords: list[str] | None = None
     strict_sa_id_checksum: bool | None = None
+    debug_outbound_payload: bool | None = None
 
 
 class DryRunRequest(BaseModel):
@@ -196,6 +197,7 @@ class ChatSendRequest(BaseModel):
     provider_id: str | None = None
     model_slug: str | None = None
     preferred_node_id: str | None = None
+    debug_outbound_payload: bool = False
 
 
 class PreviewRouteRequest(BaseModel):

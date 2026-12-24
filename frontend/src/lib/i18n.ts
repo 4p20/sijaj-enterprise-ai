@@ -174,6 +174,12 @@ export const translations = {
     editProvider: "Edit",
     setDefaultProvider: "Set as Default Provider",
     saveChanges: "Save Changes",
+    debugOutboundToggle: "Inspect Outbound (Debug)",
+    debugOutboundTitle: "Inspect Outbound Payload (Debug Mode)",
+    debugOutboundDesc: "Admin-only live proof: attach the exact masked prompt (0 raw PII, no k-factor) inside the in-memory Redaction Receipt for each Masked Cloud turn. Never stored in audit logs.",
+    viewExactPayload: "View Exact Payload Sent to Cloud API",
+    copyPayload: "Copy",
+    debugBadge: "DEBUG",
   },
   ar: {
     brand: "سياج",
@@ -348,6 +354,12 @@ export const translations = {
     editProvider: "تعديل",
     setDefaultProvider: "تعيين كمزوّد افتراضي",
     saveChanges: "حفظ التعديلات",
+    debugOutboundToggle: "معاينة المُرسل للسحابة (تصحيح)",
+    debugOutboundTitle: "معاينة النص المقنّع المُرسل للسحابة (وضع التصحيح)",
+    debugOutboundDesc: "للمسؤول فقط: إرفاق النص المقنّع الفعلي (بدون أي بيانات خام أو معامل k) داخل إيصال التقنيع في الذاكرة فقط أثناء المحادثة. لا يُحفظ أبداً في سجلات التدقيق.",
+    viewExactPayload: "عرض النص الفعلي المُرسل إلى Cloud API",
+    copyPayload: "نسخ",
+    debugBadge: "تصحيح",
   },
 } as const;
 

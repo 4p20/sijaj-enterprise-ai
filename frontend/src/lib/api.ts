@@ -58,7 +58,7 @@ export interface ChatMessage {
   verified_tools?: string[];
   rag_sources?: string[];
   ocr_confidence?: number | null;
-  masked_preview?: string;
+  outbound_masked_preview?: string;
   error_message?: string;
   ttft_ms?: number;
   tokens_per_sec?: number;
@@ -221,6 +221,7 @@ export interface Policies {
   pii_rules: Record<string, boolean>;
   custom_keywords: string[];
   strict_sa_id_checksum: boolean;
+  debug_outbound_payload?: boolean;
 }
 
 export interface AuditLogRow {
@@ -295,6 +296,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
 
 export interface StreamHandlers {
   onMeta?: (data: Record<string, unknown>) => void;
+  onRedactionReceipt?: (data: Record<string, unknown>) => void;
   onStatus?: (data: { stage: string; message: string }) => void;
   onNode?: (data: Record<string, unknown>) => void;
   onQueue?: (data: { queue_position: number }) => void;
@@ -314,6 +316,7 @@ export async function streamChatMessage(
     attachment_ids: string[];
     model_slug?: string | null;
     preferred_node_id?: string | null;
+    debug_outbound_payload?: boolean;
   },
   handlers: StreamHandlers,
   signal?: AbortSignal
@@ -370,6 +373,7 @@ export async function streamChatMessage(
     try {
       const parsed = JSON.parse(dataStr);
       if (eventName === "meta") handlers.onMeta?.(parsed);
+      else if (eventName === "redaction_receipt") handlers.onRedactionReceipt?.(parsed);
       else if (eventName === "status") handlers.onStatus?.(parsed);
       else if (eventName === "node") handlers.onNode?.(parsed);
       else if (eventName === "queue") handlers.onQueue?.(parsed);

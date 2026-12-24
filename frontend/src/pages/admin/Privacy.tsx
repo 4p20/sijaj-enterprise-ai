@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Play, Plus, Save, Shield, ShieldAlert, X } from "lucide-react";
+import { Eye, Play, Plus, Save, Shield, ShieldAlert, X } from "lucide-react";
 import { apiRequest, Policies, RouteDecision } from "../../lib/api";
 import { useApp } from "../../store/appStore";
 import { routeSignalStyle } from "../../lib/utils";
@@ -138,6 +138,26 @@ export const AdminPrivacy: React.FC = () => {
           checked={policies.global_airgap}
           onChange={(e) => setPolicies({ ...policies, global_airgap: e.target.checked })}
           className="w-4 h-4 accent-[#10B981]"
+        />
+      </div>
+
+      {/* Admin-only Debug Outbound Payload Toggle (OFF by default) */}
+      <div className="p-4 rounded-lg border border-subtle bg-surface flex items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-sm font-medium text-txtprimary">
+            <Eye size={16} strokeWidth={1.5} className={policies.debug_outbound_payload ? "text-txtprimary" : "text-txtmuted"} />
+            <span>{t("debugOutboundTitle")}</span>
+            <span className="px-1.5 py-0.5 rounded border border-subtle bg-elevated font-mono text-[10px] text-txtsecondary">
+              ADMIN ONLY
+            </span>
+          </div>
+          <p className="text-xs text-txtsecondary">{t("debugOutboundDesc")}</p>
+        </div>
+        <input
+          type="checkbox"
+          checked={Boolean(policies.debug_outbound_payload)}
+          onChange={(e) => setPolicies({ ...policies, debug_outbound_payload: e.target.checked })}
+          className="w-4 h-4 accent-[#FAFAFA]"
         />
       </div>
 
