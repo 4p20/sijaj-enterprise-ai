@@ -20,6 +20,7 @@ import {
   Square,
   Sun,
   Trash2,
+  Upload,
   Wifi,
   X,
 } from "lucide-react";
@@ -28,7 +29,9 @@ import {
   AttachmentMeta,
   ChatMessage,
   Conversation,
+  DomainMode,
   RouteDecision,
+  RoutingMode,
   streamChatMessage,
 } from "../lib/api";
 import { useApp } from "../store/appStore";
@@ -47,6 +50,9 @@ const RedactionReceipt: React.FC<{
   extractedChars?: number;
   extractedTokens?: number;
   attachedFiles?: number;
+  verifiedTools?: string[];
+  ragSources?: string[];
+  ocrConfidence?: number | null;
   promptTokens?: number;
 }> = ({
   summary,
@@ -58,13 +64,18 @@ const RedactionReceipt: React.FC<{
   extractedChars,
   extractedTokens,
   attachedFiles,
+  verifiedTools,
+  ragSources,
+  ocrConfidence,
   promptTokens,
 }) => {
   const { t } = useApp();
   const [open, setOpen] = useState(false);
   const entries = Object.entries(summary || {}).filter(([, v]) => v > 0);
   const hasDoc = Boolean((extractedChars && extractedChars > 0) || (attachedFiles && attachedFiles > 0));
-  if (!routePath && entries.length === 0 && !hasDoc) return null;
+  const hasTools = Boolean(verifiedTools && verifiedTools.length > 0);
+  const hasRag = Boolean(ragSources && ragSources.length > 0);
+  if (!routePath && entries.length === 0 && !hasDoc && !hasTools && !hasRag) return null;
 
   const total = entries.reduce((acc, [, v]) => acc + v, 0);
   const sig = routeSignalStyle(routePath);
@@ -77,22 +88,39 @@ const RedactionReceipt: React.FC<{
         onClick={() => setOpen((o) => !o)}
         className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-mono text-txtsecondary hover:bg-elevated flex-wrap"
       >
-        <span className="inline-flex items-center gap-2 flex-wrap">
+        <span className="inline-flex items-center gap-1.5 flex-wrap">
           <Shield size={12} strokeWidth={1.5} className={routePath === "MASKED_CLOUD_PROXY" ? "text-[#F59E0B]" : "text-[#10B981]"} />
           <span>{t("redactionReceipt")}</span>
-          {routePath && (
-            <span className={`px-1.5 py-0.2 rounded border text-[10px] ${sig.badge}`}>
-              {routePath}
-            </span>
-          )}
+          {routePath && <span className={`px-1.5 py-0.2 rounded border text-[10px] ${sig.badge}`}>{routePath}</span>}
           {modelUsed && (
-            <span className="px-1.5 py-0.2 rounded bg-elevated border border-subtle text-[10px] text-txtprimary max-w-[190px] truncate">
+            <span className="px-1.5 py-0.2 rounded bg-elevated border border-subtle text-[10px] text-txtprimary max-w-[170px] truncate">
               {modelUsed}
             </span>
           )}
           {hasDoc && (
             <span className="px-1.5 py-0.2 rounded bg-elevated border border-subtle text-[10px] text-txtsecondary tabular-nums">
-              DOC: {(extractedChars || 0).toLocaleString()} chars · {extractedTokens || 0} tok
+              DOC: {(extractedChars || 0).toLocaleString()}c · {extractedTokens || 0}t
+            </span>
+          )}
+          {ocrConfidence !== null && ocrConfidence !== undefined && (
+            <span
+              className={`px-1.5 py-0.2 rounded border text-[10px] tabular-nums ${
+                ocrConfidence >= 75
+                  ? "text-[#10B981] border-[#10B981]/30 bg-[rgba(16,185,129,0.10)]"
+                  : "text-[#F59E0B] border-[#F59E0B]/30 bg-[rgba(245,158,11,0.10)]"
+              }`}
+            >
+              OCR {ocrConfidence.toFixed(0)}%
+            </span>
+          )}
+          {hasTools && (
+            <span className="px-1.5 py-0.2 rounded border border-[#10B981]/30 bg-[rgba(16,185,129,0.10)] text-[#10B981] text-[10px]">
+              Verified Math: {verifiedTools!.join(", ")}
+            </span>
+          )}
+          {hasRag && (
+            <span className="px-1.5 py-0.2 rounded border border-[#3B82F6]/30 bg-[rgba(59,130,246,0.10)] text-[#3B82F6] text-[10px]">
+              RAG: {ragSources!.length}
             </span>
           )}
           {(entries.length > 0 || routePath === "MASKED_CLOUD_PROXY") && (
@@ -131,6 +159,16 @@ const RedactionReceipt: React.FC<{
               </span>
             </span>
           </div>
+          {hasRag && (
+            <div className="flex flex-wrap gap-1.5">
+              <span className="text-txtmuted">RAG_SOURCES:</span>
+              {ragSources!.map((src) => (
+                <span key={src} className="px-2 py-0.5 rounded bg-inputbg border border-subtle text-[#3B82F6]">
+                  {src}
+                </span>
+              ))}
+            </div>
+          )}
           {(entries.length > 0 || scalingApplied) && (
             <div className="flex flex-wrap gap-1.5">
               {entries.map(([cat, count]) => (
@@ -156,6 +194,7 @@ export const EmployeeChat: React.FC = () => {
     user,
     lang,
     theme,
+    telemetry,
     toggleLang,
     toggleTheme,
     setMode,
@@ -177,18 +216,45 @@ export const EmployeeChat: React.FC = () => {
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
-  const [forceLocal, setForceLocal] = useState(false);
+  const [routingMode, setRoutingMode] = useState<RoutingMode>(
+    () => (localStorage.getItem("sijaj_routing_mode") as RoutingMode) || "auto"
+  );
+  const [domainMode, setDomainMode] = useState<DomainMode>(
+    () => (localStorage.getItem("sijaj_domain_mode") as DomainMode) || "general"
+  );
   const [attachments, setAttachments] = useState<AttachmentMeta[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [previewRoute, setPreviewRoute] = useState<RouteDecision | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [activeRoute, setActiveRoute] = useState<string | undefined>(undefined);
   const [lastTtft, setLastTtft] = useState<number>(0);
   const [lastTps, setLastTps] = useState<number>(0);
   const [queuePos, setQueuePos] = useState<number>(0);
+  const [dragActive, setDragActive] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const dragCounterRef = useRef(0);
+  // CRITICAL FIX for "First Message Does Nothing" race condition:
+  // Prevent useEffect([activeConvId]) from wiping optimistic messages or aborting stream
+  // when a brand-new conversation is created right inside handleSend().
+  const skipNextFetchConvIdRef = useRef<string | null>(null);
+  const sendingRef = useRef(false);
+
+  const cloudDisabledReason = telemetry?.global_airgap
+    ? t("cloudBlockedAirgap")
+    : telemetry && !telemetry.cloud_ready
+    ? t("cloudBlockedNoProvider")
+    : "";
+
+  useEffect(() => {
+    localStorage.setItem("sijaj_routing_mode", routingMode);
+  }, [routingMode]);
+
+  useEffect(() => {
+    localStorage.setItem("sijaj_domain_mode", domainMode);
+  }, [domainMode]);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -210,9 +276,7 @@ export const EmployeeChat: React.FC = () => {
       ]);
       const opts: Array<{ value: string; label: string }> = [];
       for (const m of localSt.models || []) {
-        if (m.is_cached) {
-          opts.push({ value: m.filename, label: m.display_name });
-        }
+        if (m.is_cached) opts.push({ value: m.filename, label: m.display_name });
       }
       for (const om of localSt.ollama_models || []) {
         opts.push({ value: om.slug, label: `Ollama · ${om.name}` });
@@ -221,7 +285,7 @@ export const EmployeeChat: React.FC = () => {
       setHasLocalModel(opts.length > 0);
       setAvailableNodes(nodeList || []);
     } catch {
-      // keep silent in background poll
+      // silent background refresh
     }
   }, []);
 
@@ -234,13 +298,21 @@ export const EmployeeChat: React.FC = () => {
 
   useEffect(() => {
     if (!activeConvId) {
-      setMessages([]);
+      if (!sendingRef.current) setMessages([]);
+      return;
+    }
+    // Skip re-fetching history for the brand-new conversation currently streaming its first message
+    if (skipNextFetchConvIdRef.current === activeConvId) {
+      skipNextFetchConvIdRef.current = null;
+      return;
+    }
+    if (sendingRef.current) {
       return;
     }
     let cancelled = false;
     apiRequest<ChatMessage[]>(`/api/v1/chat/conversations/${activeConvId}/messages`)
       .then((rows) => {
-        if (!cancelled) setMessages(rows);
+        if (!cancelled && !sendingRef.current) setMessages(rows);
       })
       .catch((err) => notify(err instanceof Error ? err.message : "Failed to load messages", "error"));
     return () => {
@@ -250,7 +322,7 @@ export const EmployeeChat: React.FC = () => {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, streaming]);
+  }, [messages, streaming]);
 
   // Debounced live pre-send routing preview
   useEffect(() => {
@@ -263,18 +335,22 @@ export const EmployeeChat: React.FC = () => {
         method: "POST",
         body: JSON.stringify({
           content: input,
-          force_local: forceLocal,
+          routing_mode: routingMode,
+          force_local: routingMode === "local",
+          force_cloud: routingMode === "cloud",
           attachment_ids: attachments.map((a) => a.id),
         }),
       })
         .then(setPreviewRoute)
         .catch(() => {});
-    }, 280);
+    }, 240);
     return () => window.clearTimeout(timer);
-  }, [input, forceLocal, attachments]);
+  }, [input, routingMode, attachments]);
 
   const handleNewChat = () => {
     if (streaming) abortRef.current?.abort();
+    sendingRef.current = false;
+    skipNextFetchConvIdRef.current = null;
     setActiveConvId(null);
     setMessages([]);
     setAttachments([]);
@@ -295,42 +371,107 @@ export const EmployeeChat: React.FC = () => {
     }
   };
 
-  const handleFileUpload = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    for (const file of Array.from(files)) {
-      const form = new FormData();
-      form.append("file", file);
-      try {
-        const res = await apiRequest<{
-          attachment_id: string;
-          filename: string;
-          size_bytes: number;
-          estimated_tokens: number;
-          is_sensitive: boolean;
-          pii_counts: Record<string, number>;
-        }>("/api/v1/chat/upload", { method: "POST", body: form });
-        setAttachments((prev) => [
-          ...prev,
-          {
-            id: res.attachment_id,
-            filename: res.filename,
-            size_bytes: res.size_bytes,
-            tokens: res.estimated_tokens,
-            is_sensitive: res.is_sensitive,
-            pii_counts: res.pii_counts,
-          },
-        ]);
-        notify(`${res.filename} parsed (${res.estimated_tokens} tok)`, "success");
-      } catch (err) {
-        notify(err instanceof Error ? err.message : "Upload failed", "error");
+  const handleFileUpload = async (files: FileList | File[] | null) => {
+    if (!files) return;
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setUploadingFiles(true);
+    try {
+      for (const file of list) {
+        const isImg = file.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp|tiff?)$/i.test(file.name);
+        const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+        const form = new FormData();
+        form.append("file", file);
+        try {
+          const res = await apiRequest<{
+            attachment_id: string;
+            filename: string;
+            size_bytes: number;
+            extracted_chars: number;
+            estimated_tokens: number;
+            is_sensitive: boolean;
+            pii_counts: Record<string, number>;
+            ocr_confidence?: number | null;
+            ocr_engine?: string;
+            ocr_warnings?: string[];
+          }>("/api/v1/chat/upload", { method: "POST", body: form });
+          setAttachments((prev) => [
+            ...prev,
+            {
+              id: res.attachment_id,
+              filename: res.filename,
+              size_bytes: res.size_bytes,
+              chars: res.extracted_chars,
+              tokens: res.estimated_tokens,
+              is_sensitive: res.is_sensitive,
+              pii_counts: res.pii_counts,
+              ocr_confidence: res.ocr_confidence,
+              ocr_engine: res.ocr_engine,
+              preview_url: previewUrl,
+            },
+          ]);
+          const ocrNote = res.ocr_confidence != null ? ` · OCR ${res.ocr_confidence.toFixed(0)}%` : "";
+          notify(`${res.filename} (${res.estimated_tokens} tok${ocrNote})`, "success");
+          if (res.ocr_warnings && res.ocr_warnings.length > 0) {
+            notify(res.ocr_warnings[0], "warn");
+          }
+        } catch (err) {
+          if (previewUrl) URL.revokeObjectURL(previewUrl);
+          notify(err instanceof Error ? err.message : "Upload failed", "error");
+        }
       }
+    } finally {
+      setUploadingFiles(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
-    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  // Full-workspace drag-and-drop handlers with depth counter (zero flicker)
+  const onDragEnter = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current += 1;
+    if (e.dataTransfer?.types?.includes("Files")) {
+      setDragActive(true);
+    }
+  };
+
+  const onDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  const onDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setDragActive(false);
+    }
+  };
+
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = 0;
+    setDragActive(false);
+    if (e.dataTransfer?.files?.length) {
+      void handleFileUpload(e.dataTransfer.files);
+    }
   };
 
   const handleSend = async () => {
     const prompt = input.trim();
-    if (!prompt || streaming) return;
+    if (!prompt || sendingRef.current || uploadingFiles) return;
+
+    if (routingMode === "cloud" && cloudDisabledReason) {
+      notify(cloudDisabledReason, "warn");
+      return;
+    }
+
+    sendingRef.current = true;
+    setStreaming(true);
+    setQueuePos(0);
 
     let convId = activeConvId;
     if (!convId) {
@@ -340,9 +481,13 @@ export const EmployeeChat: React.FC = () => {
           body: JSON.stringify({ title: prompt.slice(0, 60) }),
         });
         convId = created.id;
+        // Mark this newly created conversation so the activeConvId effect does NOT wipe optimistic messages
+        skipNextFetchConvIdRef.current = convId;
         setActiveConvId(convId);
         setConversations((prev) => [created, ...prev]);
       } catch (err) {
+        sendingRef.current = false;
+        setStreaming(false);
         notify(err instanceof Error ? err.message : "Failed to create conversation", "error");
         return;
       }
@@ -355,14 +500,12 @@ export const EmployeeChat: React.FC = () => {
     setInput("");
     setAttachments([]);
     setPreviewRoute(null);
-    setStreaming(true);
-    setQueuePos(0);
 
     setMessages((prev) => [
       ...prev,
       {
         id: tempUserId,
-        conversation_id: convId!,
+        conversation_id: convId,
         role: "user",
         content: prompt,
         attachments: usedAttachments,
@@ -370,7 +513,7 @@ export const EmployeeChat: React.FC = () => {
       },
       {
         id: tempAsstId,
-        conversation_id: convId!,
+        conversation_id: convId,
         role: "assistant",
         content: "",
         created_at: new Date().toISOString(),
@@ -385,7 +528,10 @@ export const EmployeeChat: React.FC = () => {
         {
           conversation_id: convId,
           content: prompt,
-          force_local: forceLocal,
+          routing_mode: routingMode,
+          force_local: routingMode === "local",
+          force_cloud: routingMode === "cloud",
+          domain_mode: domainMode,
           attachment_ids: usedAttachments.map((a) => a.id),
           model_slug: selectedModel || null,
           preferred_node_id: selectedNodeId || null,
@@ -404,6 +550,9 @@ export const EmployeeChat: React.FC = () => {
                       extracted_chars: Number(meta.extracted_chars || 0),
                       extracted_tokens: Number(meta.extracted_tokens || 0),
                       attached_files: Number(meta.attached_files || 0),
+                      verified_tools: (meta.verified_tools as string[]) || [],
+                      rag_sources: (meta.rag_sources as string[]) || [],
+                      ocr_confidence: meta.ocr_confidence != null ? Number(meta.ocr_confidence) : null,
                       prompt_tokens: Number(meta.estimated_tokens || 0),
                     }
                   : m
@@ -452,6 +601,9 @@ export const EmployeeChat: React.FC = () => {
                       extracted_chars: Number(done.extracted_chars ?? m.extracted_chars ?? 0),
                       extracted_tokens: Number(done.extracted_tokens ?? m.extracted_tokens ?? 0),
                       attached_files: Number(done.attached_files ?? m.attached_files ?? 0),
+                      verified_tools: (done.verified_tools as string[]) || m.verified_tools || [],
+                      rag_sources: (done.rag_sources as string[]) || m.rag_sources || [],
+                      ocr_confidence: done.ocr_confidence != null ? Number(done.ocr_confidence) : m.ocr_confidence,
                       prompt_tokens: Number(done.prompt_tokens ?? m.prompt_tokens ?? 0),
                       ttft_ms: ttft,
                       tokens_per_sec: tps,
@@ -470,6 +622,7 @@ export const EmployeeChat: React.FC = () => {
         notify(err instanceof Error ? err.message : "Streaming error", "error");
       }
     } finally {
+      sendingRef.current = false;
       setStreaming(false);
       abortRef.current = null;
     }
@@ -482,7 +635,26 @@ export const EmployeeChat: React.FC = () => {
   const previewSig = previewRoute ? routeSignalStyle(previewRoute.route_path) : null;
 
   return (
-    <div className="h-screen flex bg-canvas text-txtprimary overflow-hidden">
+    <div
+      className="relative h-screen flex bg-canvas text-txtprimary overflow-hidden"
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {/* Full-Workspace Obsidian Drag-and-Drop Overlay */}
+      {dragActive && (
+        <div className="fixed inset-0 z-50 bg-[#09090B]/90 flex items-center justify-center p-8 pointer-events-none">
+          <div className="w-full max-w-lg rounded-lg border-2 border-dashed border-[#10B981] bg-surface p-10 text-center space-y-3">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-md border border-[#10B981]/30 bg-[rgba(16,185,129,0.10)] text-[#10B981]">
+              <Upload size={22} strokeWidth={1.5} />
+            </div>
+            <div className="text-base font-medium text-txtprimary">{t("dropOverlayTitle")}</div>
+            <div className="text-xs font-mono text-txtsecondary">{t("dropOverlaySub")}</div>
+          </div>
+        </div>
+      )}
+
       {/* Collapsible 240px Sidebar */}
       {sidebarOpen && (
         <aside className="w-[240px] shrink-0 bg-surface border-e border-subtle flex flex-col">
@@ -601,9 +773,8 @@ export const EmployeeChat: React.FC = () => {
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Minimal Header */}
-        <header className="h-12 shrink-0 border-b border-subtle bg-canvas px-3 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
+        <header className="h-12 shrink-0 border-b border-subtle bg-canvas px-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setSidebarOpen((v) => !v)}
@@ -616,17 +787,15 @@ export const EmployeeChat: React.FC = () => {
               {conversations.find((c) => c.id === activeConvId)?.title || t("brandSub")}
             </span>
           </div>
+
           <div className="flex items-center gap-2 shrink-0">
             <select
               value={selectedModel}
               onChange={(e) => {
-                if (e.target.value === "__OPEN_MODELS__") {
-                  setMode("models");
-                } else {
-                  setSelectedModel(e.target.value);
-                }
+                if (e.target.value === "__OPEN_MODELS__") setMode("models");
+                else setSelectedModel(e.target.value);
               }}
-              className="max-w-[180px] px-2 py-1 rounded-md border border-subtle bg-surface text-[11px] font-mono text-txtprimary focus:outline-none focus:border-strong"
+              className="max-w-[175px] px-2 py-1 rounded-md border border-subtle bg-surface text-[11px] font-mono text-txtprimary focus:outline-none focus:border-strong"
               title="Model"
             >
               <option value="">{t("modelAuto")}</option>
@@ -641,7 +810,7 @@ export const EmployeeChat: React.FC = () => {
             <select
               value={selectedNodeId}
               onChange={(e) => setSelectedNodeId(e.target.value)}
-              className="max-w-[165px] px-2 py-1 rounded-md border border-subtle bg-surface text-[11px] font-mono text-txtprimary focus:outline-none focus:border-strong"
+              className="max-w-[155px] px-2 py-1 rounded-md border border-subtle bg-surface text-[11px] font-mono text-txtprimary focus:outline-none focus:border-strong"
               title="Device"
             >
               <option value="">{t("deviceAuto")}</option>
@@ -663,14 +832,13 @@ export const EmployeeChat: React.FC = () => {
           </div>
         </header>
 
-        {/* 30px Live Telemetry Bar */}
         <TelemetryBar activeRoute={activeRoute} lastTtftMs={lastTtft} lastTps={lastTps} queuePos={queuePos} />
 
         {/* Centered 768px Chat Column */}
         <main className="flex-1 overflow-y-auto px-4 py-6">
           <div className="max-w-[768px] mx-auto space-y-6">
             {messages.length === 0 ? (
-              <div className="pt-20 text-center space-y-3">
+              <div className="pt-16 text-center space-y-3">
                 <div className="inline-flex items-center justify-center p-3 rounded-lg bg-surface border border-subtle">
                   <SiyajLogo size={32} showWordmark={false} />
                 </div>
@@ -713,15 +881,10 @@ export const EmployeeChat: React.FC = () => {
               messages.map((msg) => {
                 const sig = msg.route_path ? routeSignalStyle(msg.route_path) : null;
                 return (
-                  <div
-                    key={msg.id}
-                    className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}
-                  >
+                  <div key={msg.id} className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}>
                     <div
                       className={`w-full rounded-lg border px-4 py-3 ${
-                        msg.role === "user"
-                          ? "max-w-[85%] bg-elevated border-subtle"
-                          : "bg-surface border-subtle"
+                        msg.role === "user" ? "max-w-[85%] bg-elevated border-subtle" : "bg-surface border-subtle"
                       }`}
                     >
                       {msg.role === "assistant" && (
@@ -751,7 +914,11 @@ export const EmployeeChat: React.FC = () => {
                               key={att.id}
                               className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-subtle bg-inputbg text-[11px] font-mono text-txtsecondary"
                             >
-                              <FileText size={11} strokeWidth={1.5} />
+                              {att.preview_url ? (
+                                <img src={att.preview_url} alt={att.filename} className="w-4 h-4 rounded-sm object-cover" />
+                              ) : (
+                                <FileText size={11} strokeWidth={1.5} />
+                              )}
                               <span>{att.filename}</span>
                               <span className="text-txtmuted">({att.tokens} tok)</span>
                             </span>
@@ -763,7 +930,7 @@ export const EmployeeChat: React.FC = () => {
                         msg.content ? (
                           <MarkdownContent content={msg.content} />
                         ) : (
-                          <span className="text-xs font-mono text-txtmuted">...</span>
+                          <span className="text-xs font-mono text-txtmuted animate-pulse">Analyzing...</span>
                         )
                       ) : (
                         <p className="text-sm whitespace-pre-wrap leading-relaxed text-txtprimary">{msg.content}</p>
@@ -780,6 +947,9 @@ export const EmployeeChat: React.FC = () => {
                           extractedChars={msg.extracted_chars}
                           extractedTokens={msg.extracted_tokens}
                           attachedFiles={msg.attached_files}
+                          verifiedTools={msg.verified_tools}
+                          ragSources={msg.rag_sources}
+                          ocrConfidence={msg.ocr_confidence}
                           promptTokens={msg.prompt_tokens}
                         />
                       )}
@@ -802,13 +972,25 @@ export const EmployeeChat: React.FC = () => {
                     key={att.id}
                     className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-subtle bg-surface text-xs font-mono"
                   >
-                    <FileText size={12} strokeWidth={1.5} className="text-txtmuted" />
-                    <span className="max-w-[180px] truncate">{att.filename}</span>
+                    {att.preview_url ? (
+                      <img src={att.preview_url} alt={att.filename} className="w-5 h-5 rounded-sm object-cover" />
+                    ) : (
+                      <FileText size={12} strokeWidth={1.5} className="text-txtmuted" />
+                    )}
+                    <span className="max-w-[160px] truncate">{att.filename}</span>
                     <span className="text-txtmuted text-[10px]">{formatBytes(att.size_bytes)}</span>
+                    {att.ocr_confidence != null && (
+                      <span className={`text-[10px] ${att.ocr_confidence >= 75 ? "text-[#10B981]" : "text-[#F59E0B]"}`}>
+                        OCR {att.ocr_confidence.toFixed(0)}%
+                      </span>
+                    )}
                     {att.is_sensitive && <span className="w-1.5 h-1.5 rounded-full bg-[#F59E0B]" title="Sensitive" />}
                     <button
                       type="button"
-                      onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                      onClick={() => {
+                        if (att.preview_url) URL.revokeObjectURL(att.preview_url);
+                        setAttachments((prev) => prev.filter((a) => a.id !== att.id));
+                      }}
                       className="text-txtmuted hover:text-txtprimary"
                     >
                       <X size={12} strokeWidth={1.5} />
@@ -833,37 +1015,67 @@ export const EmployeeChat: React.FC = () => {
                 className="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-sm text-txtprimary placeholder:text-txtmuted focus:outline-none"
               />
 
-              <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1 border-t border-subtle/60">
+              <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1 border-t border-subtle/60 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
                   <input
                     ref={fileInputRef}
                     type="file"
                     multiple
-                    accept=".txt,.md,.csv,.pdf,.docx,.xlsx"
+                    accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff"
                     className="hidden"
                     onChange={(e) => void handleFileUpload(e.target.files)}
                   />
                   <button
                     type="button"
+                    disabled={uploadingFiles}
                     onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs text-txtsecondary hover:text-txtprimary hover:bg-elevated border border-transparent hover:border-subtle"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs text-txtsecondary hover:text-txtprimary hover:bg-elevated border border-transparent hover:border-subtle disabled:opacity-40"
                     title={t("attachFile")}
                   >
                     <Paperclip size={14} strokeWidth={1.5} />
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setForceLocal((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs border transition-colors ${
-                      forceLocal
-                        ? "border-[#10B981]/40 bg-[rgba(16,185,129,0.10)] text-[#10B981]"
-                        : "border-subtle bg-inputbg text-txtsecondary hover:text-txtprimary"
-                    }`}
+                  {/* Explicit 3-way Auto | Local | Cloud Routing Mode Selector */}
+                  <div className="inline-flex rounded-md border border-subtle bg-inputbg p-0.5 text-[11px] font-mono">
+                    {(["auto", "local", "cloud"] as RoutingMode[]).map((rm) => {
+                      const isCloudDisabled = rm === "cloud" && Boolean(cloudDisabledReason);
+                      const active = routingMode === rm;
+                      const label = rm === "auto" ? t("modeAuto") : rm === "local" ? t("modeLocal") : t("modeCloud");
+                      return (
+                        <button
+                          key={rm}
+                          type="button"
+                          disabled={isCloudDisabled}
+                          title={isCloudDisabled ? cloudDisabledReason : undefined}
+                          onClick={() => setRoutingMode(rm)}
+                          className={`px-2 py-0.5 rounded transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${
+                            active
+                              ? rm === "local"
+                                ? "bg-[rgba(16,185,129,0.16)] text-[#10B981]"
+                                : rm === "cloud"
+                                ? "bg-[rgba(245,158,11,0.16)] text-[#F59E0B]"
+                                : "bg-elevated text-txtprimary"
+                              : "text-txtsecondary hover:text-txtprimary"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Domain Mode Selector */}
+                  <select
+                    value={domainMode}
+                    onChange={(e) => setDomainMode(e.target.value as DomainMode)}
+                    className="px-2 py-1 rounded-md border border-subtle bg-inputbg text-[11px] text-txtsecondary focus:outline-none focus:border-strong"
+                    title="Domain Specialist"
                   >
-                    <Shield size={13} strokeWidth={1.5} />
-                    <span>{t("forceLocalShort")}</span>
-                  </button>
+                    <option value="general">{t("domainGeneral")}</option>
+                    <option value="finance">{t("domainFinance")}</option>
+                    <option value="logistics">{t("domainLogistics")}</option>
+                    <option value="contracts">{t("domainContracts")}</option>
+                  </select>
 
                   {previewRoute && previewSig && (
                     <span
@@ -871,7 +1083,7 @@ export const EmployeeChat: React.FC = () => {
                     >
                       <span className={`w-1.5 h-1.5 rounded-full ${previewSig.dot}`} />
                       <span>{t(previewSig.labelKey)}</span>
-                      <span className="opacity-75">· {previewRoute.estimated_tokens} tok</span>
+                      <span className="opacity-75">· {previewRoute.estimated_tokens}t</span>
                     </span>
                   )}
                 </div>
@@ -889,7 +1101,7 @@ export const EmployeeChat: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => void handleSend()}
-                    disabled={!input.trim()}
+                    disabled={!input.trim() || uploadingFiles}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium bg-ctabg text-ctatext hover:opacity-90 disabled:opacity-40"
                   >
                     <Send size={13} strokeWidth={1.5} />
@@ -898,6 +1110,9 @@ export const EmployeeChat: React.FC = () => {
                 )}
               </div>
             </div>
+            {routingMode === "cloud" && cloudDisabledReason && (
+              <div className="text-[11px] font-mono text-[#F59E0B]">{cloudDisabledReason}</div>
+            )}
           </div>
         </footer>
       </div>

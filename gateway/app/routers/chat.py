@@ -14,6 +14,7 @@ from gateway.app.models_schema import (
     ConversationCreateRequest,
     PreviewRouteRequest,
     RouteDecision,
+    ToolCalculateRequest,
 )
 from gateway.app.security import decrypt_secret, get_current_user
 from gateway.app.services.audit import log_audit_event
@@ -23,7 +24,11 @@ from gateway.app.services.doc_parser import (
     get_user_attachments,
     parse_and_stage_upload,
 )
-from gateway.app.services.linear_scaler import build_masked_cloud_system_prompt
+from gateway.app.services.domain_tools import (
+    detect_and_run_verified_calculations,
+    dispatch_tool,
+    format_verified_calculations_xml,
+)
 from gateway.app.services.pii_engine import LeakDetectedError, RedactionVault
 from gateway.app.services.privacy_router import (
     decide_route,
@@ -31,34 +36,20 @@ from gateway.app.services.privacy_router import (
     inspect_sensitivity,
     prepare_masked_payload,
 )
+from gateway.app.services.prompts import build_enterprise_system_prompt
+from gateway.app.services.rag_engine import format_knowledge_context, hybrid_search
 from gateway.app.services.scheduler import scheduler, stream_worker_completion
 from gateway.app.services.stream_rehydrator import StreamRehydrator
 
-router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
-
-ATTACHED_DOC_SYSTEM_RULES = (
-    "ATTACHED DOCUMENT RULES (MANDATORY):\n"
-    "- Any uploaded file has ALREADY been extracted into text and is provided directly inside "
-    '<ATTACHED_DOCUMENT filename="...">...</ATTACHED_DOCUMENT> tags in the user message.\n'
-    "- NEVER say 'I cannot open uploaded files' or claim you cannot access the attachment.\n"
-    "- Read ALL rows, columns, and numbers (including Revenue, COGS, Operating Expense / OpEx, Payroll, "
-    "and Quantity_Units) strictly from inside <ATTACHED_DOCUMENT>. NEVER invent, assume, or hallucinate data.\n"
-    "- Respond clearly in natural, accurate Arabic or English matching the user's language."
-)
+router = APIRouter(prefix="/api/v1", tags=["chat"])
 
 
-def build_local_system_prompt() -> str:
-    return (
-        "You are SIYAJ Air-Gapped Local Enterprise AI Analyst.\n"
-        + ATTACHED_DOC_SYSTEM_RULES
-    )
+def build_local_system_prompt(domain_mode: str = "general") -> str:
+    return build_enterprise_system_prompt(domain_mode=domain_mode, route_path="LOCAL_LAN")
 
 
-def build_direct_cloud_system_prompt() -> str:
-    return (
-        "You are SIYAJ Enterprise AI Analyst.\n"
-        + ATTACHED_DOC_SYSTEM_RULES
-    )
+def build_direct_cloud_system_prompt(domain_mode: str = "general") -> str:
+    return build_enterprise_system_prompt(domain_mode=domain_mode, route_path="DIRECT_CLOUD")
 
 
 def _sse_event(event: str, data: dict[str, Any]) -> str:
@@ -97,7 +88,18 @@ def _get_default_local_model(model_slug: str | None = None) -> str:
     return row["filename"] if row else ""
 
 
-@router.get("/conversations")
+@router.post("/tools/calculate")
+def run_deterministic_tool(
+    payload: ToolCalculateRequest,
+    _user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        return dispatch_tool(payload.tool, payload.params)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/chat/conversations")
 def list_conversations(user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
     with db_session() as conn:
         rows = conn.execute(
@@ -107,7 +109,7 @@ def list_conversations(user: dict[str, Any] = Depends(get_current_user)) -> list
     return [dict(r) for r in rows]
 
 
-@router.post("/conversations", status_code=status.HTTP_201_CREATED)
+@router.post("/chat/conversations", status_code=status.HTTP_201_CREATED)
 def create_conversation(
     payload: ConversationCreateRequest,
     user: dict[str, Any] = Depends(get_current_user),
@@ -123,7 +125,7 @@ def create_conversation(
     return {"id": cid, "title": title, "created_at": now, "updated_at": now}
 
 
-@router.delete("/conversations/{conv_id}")
+@router.delete("/chat/conversations/{conv_id}")
 def delete_conversation(conv_id: str, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, str]:
     with db_session() as conn:
         cur = conn.execute("DELETE FROM conversations WHERE id = ? AND user_id = ?", (conv_id, user["id"]))
@@ -132,7 +134,7 @@ def delete_conversation(conv_id: str, user: dict[str, Any] = Depends(get_current
     return {"status": "deleted"}
 
 
-@router.get("/conversations/{conv_id}/messages")
+@router.get("/chat/conversations/{conv_id}/messages")
 def list_messages(conv_id: str, user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
     with db_session() as conn:
         conv = conn.execute(
@@ -159,6 +161,9 @@ def list_messages(conv_id: str, user: dict[str, Any] = Depends(get_current_user)
             item["node_name"] = str(parsed_att.get("node_name") or "")
             item["provider_name"] = str(parsed_att.get("provider_name") or "")
             item["scaling_applied"] = bool(parsed_att.get("scaling_applied", False))
+            item["verified_tools"] = list(parsed_att.get("verified_tools") or [])
+            item["rag_sources"] = list(parsed_att.get("rag_sources") or [])
+            item["ocr_confidence"] = parsed_att.get("ocr_confidence")
         else:
             item["attachments"] = parsed_att if isinstance(parsed_att, list) else []
         try:
@@ -169,7 +174,7 @@ def list_messages(conv_id: str, user: dict[str, Any] = Depends(get_current_user)
     return out
 
 
-@router.post("/upload")
+@router.post("/chat/upload")
 async def upload_document(
     file: UploadFile = File(...),
     user: dict[str, Any] = Depends(get_current_user),
@@ -187,10 +192,13 @@ async def upload_document(
         "is_sensitive": is_sensitive,
         "pii_counts": pii_counts,
         "scaling_needed": scaling_needed,
+        "ocr_confidence": att.ocr_confidence,
+        "ocr_engine": att.ocr_engine,
+        "ocr_warnings": att.ocr_warnings,
     }
 
 
-@router.post("/preview-route", response_model=RouteDecision)
+@router.post("/chat/preview-route", response_model=RouteDecision)
 def preview_route(
     payload: PreviewRouteRequest,
     user: dict[str, Any] = Depends(get_current_user),
@@ -208,13 +216,36 @@ def preview_route(
     return decide_route(
         combined,
         policies,
+        routing_mode=payload.routing_mode,
         force_local=payload.force_local,
+        force_cloud=payload.force_cloud,
         local_nodes_online=online_nodes,
         cloud_provider_ready=(provider is not None),
     )
 
 
-@router.post("/send")
+def _blocked_message(reason: str) -> str:
+    if reason == "global_airgap_blocks_cloud":
+        return (
+            "Cloud routing is blocked because Global Air-Gap Killswitch is enabled. "
+            "Switch to Local or Auto, or disable Air-Gap in Admin → Privacy & Proxy."
+        )
+    if reason == "cloud_provider_not_configured":
+        return (
+            "No enabled Cloud AI provider is configured. Add an encrypted API provider in "
+            "Admin → Cloud Providers, or switch routing mode to Local."
+        )
+    if reason == "masked_cloud_proxy_disabled":
+        return "Masked Cloud Proxy is disabled by Admin privacy policy for sensitive payloads."
+    if reason == "direct_cloud_disabled":
+        return "Direct Cloud routing is disabled by Admin privacy policy."
+    return (
+        "Request blocked by SIYAJ fail-closed privacy policy: no local LAN workers are online "
+        "and Cloud Proxy is unavailable or disabled."
+    )
+
+
+@router.post("/chat/send")
 async def send_chat_message(
     payload: ChatSendRequest,
     user: dict[str, Any] = Depends(get_current_user),
@@ -240,12 +271,17 @@ async def send_chat_message(
             "size_bytes": a.size_bytes,
             "chars": a.extracted_chars,
             "tokens": a.estimated_tokens,
+            "ocr_confidence": a.ocr_confidence,
+            "ocr_engine": a.ocr_engine,
         }
         for a in attachments
     ]
     extracted_chars_total = sum(a.extracted_chars for a in attachments)
     extracted_tokens_total = sum(a.estimated_tokens for a in attachments)
     attached_files_count = len(attachments)
+    ocr_confs = [a.ocr_confidence for a in attachments if a.ocr_confidence is not None]
+    min_ocr_conf = min(ocr_confs) if ocr_confs else None
+    low_ocr_warning = bool(min_ocr_conf is not None and min_ocr_conf < 75.0)
 
     full_user_input = payload.content
     if attachments:
@@ -256,12 +292,22 @@ async def send_chat_message(
             f"{doc_xml}"
         )
 
+    # Phase 2: Deterministic exact Decimal calculations on detected financial tables
+    verified_tools, verified_results, verified_xml_local = detect_and_run_verified_calculations(full_user_input)
+
+    # Phase 4: Offline-first Hybrid RAG retrieval
+    rag_chunks = hybrid_search(payload.content, top_k=4)
+    rag_sources = list(dict.fromkeys([c["title"] for c in rag_chunks]))
+    rag_xml = format_knowledge_context(rag_chunks)
+
     provider = _get_default_cloud_provider(payload.provider_id)
     online_nodes = scheduler.count_online_nodes()
     decision = decide_route(
         full_user_input,
         policies,
+        routing_mode=payload.routing_mode,
         force_local=payload.force_local,
+        force_cloud=payload.force_cloud,
         local_nodes_online=online_nodes,
         cloud_provider_ready=(provider is not None),
     )
@@ -286,7 +332,6 @@ async def send_chat_message(
                 now,
             ),
         )
-        # Auto-title new conversations from first user message
         if len(prior_rows) == 0:
             short_title = payload.content.strip().replace("\n", " ")[:64]
             conn.execute(
@@ -331,31 +376,52 @@ async def send_chat_message(
                     "extracted_chars": extracted_chars_total,
                     "extracted_tokens": extracted_tokens_total,
                     "attached_files": attached_files_count,
+                    "ocr_confidence": min_ocr_conf,
+                    "verified_tools": verified_tools,
+                    "rag_sources": rag_sources,
                 },
             )
 
             if route_path == "BLOCKED":
                 status_str = "blocked"
-                msg = (
-                    "Request blocked by SIYAJ fail-closed privacy policy: no local LAN workers are online "
-                    "and Cloud Proxy is unavailable or disabled."
-                )
+                msg = _blocked_message(decision.reason)
                 output_chunks.append(msg)
                 yield _sse_event("delta", {"text": msg})
             elif route_path == "MASKED_CLOUD_PROXY" and provider is not None:
-                # Mask entire conversation context + current prompt in one shared request vault
                 try:
                     masked_messages: list[dict[str, str]] = []
                     for hm in history[-10:]:
                         masked_hist, vault = prepare_masked_payload(hm["content"], policies, vault=vault)
                         masked_messages.append({"role": hm["role"], "content": masked_hist})
                     masked_current, vault = prepare_masked_payload(full_user_input, policies, vault=vault)
+                    if verified_tools:
+                        # Scale deterministic math outputs using the SAME k factor so Cloud sees consistent numbers
+                        scaled_calc_xml = format_verified_calculations_xml(
+                            verified_results,
+                            tools_used=verified_tools,
+                            k_factor=vault.k_factor if vault.scaling_applied else None,
+                        )
+                        masked_current = f"{masked_current}\n\n{scaled_calc_xml}"
+                    if rag_xml:
+                        masked_rag, vault = prepare_masked_payload(rag_xml, policies, vault=vault)
+                        masked_current = f"{masked_current}\n\n{masked_rag}"
+
                     scaling_applied = vault.scaling_applied
                     redaction_counts = vault.summary_counts()
-                    sys_prompt = build_masked_cloud_system_prompt(scaling_applied)
-                    cloud_payload = [{"role": "system", "content": sys_prompt}, *masked_messages, {"role": "user", "content": masked_current}]
+                    sys_prompt = build_enterprise_system_prompt(
+                        domain_mode=payload.domain_mode,
+                        route_path="MASKED_CLOUD_PROXY",
+                        scaling_applied=scaling_applied,
+                        has_verified_math=bool(verified_tools),
+                        has_rag=bool(rag_chunks),
+                        low_ocr_warning=low_ocr_warning,
+                    )
+                    cloud_payload = [
+                        {"role": "system", "content": sys_prompt},
+                        *masked_messages,
+                        {"role": "user", "content": masked_current},
+                    ]
                 except LeakDetectedError as leak_exc:
-                    # FAIL-CLOSED LEAK GATE: Abort Cloud immediately, log LEAK_ABORT_FALLBACK, reroute strictly LOCAL_LAN
                     log_audit_event(
                         action="LEAK_ABORT_FALLBACK",
                         user_id=user["id"],
@@ -398,13 +464,22 @@ async def send_chat_message(
                 provider_name = provider["name"]
                 used_model = provider["model_name"]
                 api_key = decrypt_secret(provider["api_key_encrypted"])
+                direct_input = full_user_input
+                if verified_xml_local:
+                    direct_input = f"{direct_input}\n\n{verified_xml_local}"
+                if rag_xml:
+                    direct_input = f"{direct_input}\n\n{rag_xml}"
+                sys_prompt = build_enterprise_system_prompt(
+                    domain_mode=payload.domain_mode,
+                    route_path="DIRECT_CLOUD",
+                    has_verified_math=bool(verified_tools),
+                    has_rag=bool(rag_chunks),
+                    low_ocr_warning=low_ocr_warning,
+                )
                 cloud_payload = [
-                    {
-                        "role": "system",
-                        "content": build_direct_cloud_system_prompt(),
-                    },
+                    {"role": "system", "content": sys_prompt},
                     *history[-12:],
-                    {"role": "user", "content": full_user_input},
+                    {"role": "user", "content": direct_input},
                 ]
                 async for chunk in stream_cloud_completion(provider, api_key, cloud_payload):
                     if first_token_time is None:
@@ -413,19 +488,28 @@ async def send_chat_message(
                     yield _sse_event("delta", {"text": chunk})
 
             if route_path == "LOCAL_LAN":
+                local_input = full_user_input
+                if verified_xml_local:
+                    local_input = f"{local_input}\n\n{verified_xml_local}"
+                if rag_xml:
+                    local_input = f"{local_input}\n\n{rag_xml}"
+                sys_prompt = build_enterprise_system_prompt(
+                    domain_mode=payload.domain_mode,
+                    route_path="LOCAL_LAN",
+                    has_verified_math=bool(verified_tools),
+                    has_rag=bool(rag_chunks),
+                    low_ocr_warning=low_ocr_warning,
+                )
                 local_messages = [
-                    {
-                        "role": "system",
-                        "content": build_local_system_prompt(),
-                    },
+                    {"role": "system", "content": sys_prompt},
                     *history[-10:],
-                    {"role": "user", "content": full_user_input},
+                    {"role": "user", "content": local_input},
                 ]
                 excluded_nodes: set[str] = set()
                 succeeded = False
                 last_err = ""
 
-                for attempt in range(3):  # Up to 2 pre-first-token failovers
+                for _attempt in range(3):
                     queue_events: list[int] = []
 
                     async def _on_q(pos: int) -> None:
@@ -511,7 +595,6 @@ async def send_chat_message(
             output_chunks.append(err_text)
             yield _sse_event("error", {"message": detail_safe})
         finally:
-            # Wipe ephemeral vault & linear scaling factor k immediately from RAM
             vault.wipe()
 
             total_elapsed = max(0.01, time.perf_counter() - start_time)
@@ -529,6 +612,9 @@ async def send_chat_message(
                 "node_name": used_node_name,
                 "provider_name": provider_name,
                 "scaling_applied": scaling_applied,
+                "verified_tools": verified_tools,
+                "rag_sources": rag_sources,
+                "ocr_confidence": min_ocr_conf,
             }
             with db_session() as conn:
                 conn.execute(
@@ -573,7 +659,7 @@ async def send_chat_message(
                 latency_ms=int(total_elapsed * 1000),
                 tokens_per_sec=tps,
                 status=status_str,
-                detail_safe=f"{detail_safe} | model={used_model} | doc_chars={extracted_chars_total} | doc_tok={extracted_tokens_total}",
+                detail_safe=f"{detail_safe} | model={used_model} | doc_chars={extracted_chars_total} | tools={','.join(verified_tools)} | rag={len(rag_sources)}",
             )
 
             yield _sse_event(
@@ -590,6 +676,9 @@ async def send_chat_message(
                     "extracted_chars": extracted_chars_total,
                     "extracted_tokens": extracted_tokens_total,
                     "attached_files": attached_files_count,
+                    "verified_tools": verified_tools,
+                    "rag_sources": rag_sources,
+                    "ocr_confidence": min_ocr_conf,
                     "ttft_ms": ttft_ms,
                     "tokens_per_sec": tps,
                     "prompt_tokens": decision.estimated_tokens,

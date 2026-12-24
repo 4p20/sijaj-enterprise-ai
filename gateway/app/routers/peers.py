@@ -16,6 +16,7 @@ from gateway.app.models_schema import (
 )
 from gateway.app.security import generate_pairing_code, get_current_user, verify_token_hash
 from gateway.app.services.local_runtime import local_runtime
+from gateway.app.services.model_advisor import advise_catalog
 from gateway.app.services.model_cache import list_all_download_progress, start_model_download, sync_cache_flags
 from gateway.app.services.peer_bridge import peer_client, relay_hub, ws_node_registry
 from gateway.app.services.scheduler import scheduler
@@ -43,8 +44,23 @@ async def get_local_status(_user: dict[str, Any] = Depends(get_current_user)) ->
         item["is_default_local"] = bool(item.get("is_default_local", 0))
         item["download_progress"] = progress_map.get(item["id"])
         models.append(item)
-    snap["models"] = models
+    snap["models"] = advise_catalog(models, snap["hardware"])
     return snap
+
+
+@router.get("/api/v1/local/advisor")
+def get_local_advisor(_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    sync_cache_flags()
+    hw = local_runtime.detect_hardware()
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM models ORDER BY family ASC, size_bytes ASC").fetchall()
+    models = [dict(r) for r in rows]
+    for m in models:
+        m["is_moe"] = bool(m.get("is_moe", 0))
+        m["is_vision"] = bool(m.get("is_vision", 0))
+        m["is_cached"] = bool(m.get("is_cached", 0))
+        m["is_default_local"] = bool(m.get("is_default_local", 0))
+    return {"hardware": hw, "models": advise_catalog(models, hw)}
 
 
 @router.post("/api/v1/local/engine/install")

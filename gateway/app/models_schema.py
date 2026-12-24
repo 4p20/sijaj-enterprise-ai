@@ -144,14 +144,21 @@ class ModelAddRequest(BaseModel):
     slug: str = Field(min_length=2, max_length=120, pattern=r"^[a-zA-Z0-9._-]+$")
     display_name: str = Field(min_length=2, max_length=160)
     filename: str = Field(min_length=5, max_length=200)
+    family: str = Field(default="Custom", max_length=40)
     quantization: str = Field(default="Q4_K_M", max_length=32)
     params_label: str = Field(default="7B", max_length=32)
+    active_params_label: str = Field(default="", max_length=32)
     is_moe: bool = False
+    is_vision: bool = False
+    mmproj_filename: str = Field(default="", max_length=200)
+    mmproj_url: str = Field(default="", max_length=1000)
     size_bytes: int = Field(default=0, ge=0)
     min_ram_gb: float = Field(default=8.0, ge=1.0)
     min_vram_gb: float = Field(default=4.0, ge=0.0)
     download_url: str = Field(min_length=8, max_length=1000)
     sha256: str = Field(default="", max_length=128)
+    arabic_score: int = Field(default=7, ge=1, le=10)
+    quality_tier: str = Field(default="balanced", max_length=32)
     tier: Literal["eco", "balanced", "reasoning"] = "balanced"
 
 
@@ -181,7 +188,10 @@ class ConversationCreateRequest(BaseModel):
 class ChatSendRequest(BaseModel):
     conversation_id: str
     content: str = Field(min_length=1, max_length=200000)
+    routing_mode: Literal["auto", "local", "cloud"] = "auto"
     force_local: bool = False
+    force_cloud: bool = False
+    domain_mode: Literal["general", "finance", "logistics", "contracts"] = "general"
     attachment_ids: list[str] = Field(default_factory=list)
     provider_id: str | None = None
     model_slug: str | None = None
@@ -190,7 +200,9 @@ class ChatSendRequest(BaseModel):
 
 class PreviewRouteRequest(BaseModel):
     content: str = Field(default="", max_length=200000)
+    routing_mode: Literal["auto", "local", "cloud"] = "auto"
     force_local: bool = False
+    force_cloud: bool = False
     attachment_ids: list[str] = Field(default_factory=list)
 
 
@@ -232,3 +244,17 @@ class PeerConnectRequest(BaseModel):
     gateway_url: str = Field(default="", max_length=400)
     pair_code: str = Field(default="", max_length=12)
     display_name: str = Field(default="", max_length=120)
+
+
+class ToolCalculateRequest(BaseModel):
+    tool: str = Field(min_length=2, max_length=80)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    top_k: int = Field(default=4, ge=1, le=20)
+
+
+class ResolveHfRepoRequest(BaseModel):
+    repo_or_url: str = Field(min_length=3, max_length=600)

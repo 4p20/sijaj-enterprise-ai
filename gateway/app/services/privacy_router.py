@@ -43,16 +43,20 @@ def decide_route(
     text: str,
     policies: dict[str, Any],
     *,
+    routing_mode: str = "auto",
     force_local: bool = False,
+    force_cloud: bool = False,
     local_nodes_online: int = 0,
     cloud_provider_ready: bool = False,
 ) -> RouteDecision:
     """
-    3-Path Privacy Decision Tree:
-    1. force_local OR global_airgap -> LOCAL_LAN (or BLOCKED if zero local nodes & airgap strictly cannot run? Always LOCAL_LAN so queue/message explains local requirement).
-    2. Not sensitive -> DIRECT_CLOUD (if allow_direct_cloud + provider enabled) else LOCAL_LAN.
-    3. Sensitive + estimated_tokens <= local_token_threshold + local worker online -> LOCAL_LAN.
-    4. Sensitive + exceeds threshold (or no local worker) -> MASKED_CLOUD_PROXY (if allow_masked_cloud_proxy + provider enabled) else LOCAL_LAN (if local worker online) else BLOCKED.
+    Explicit Mode + 3-Path Privacy Decision Tree:
+    - routing_mode="local" (or force_local=True): strictly LOCAL_LAN.
+    - routing_mode="cloud" (or force_cloud=True):
+        * blocked if global_airgap=True or no Cloud provider configured
+        * MASKED_CLOUD_PROXY if sensitive (never leaks raw secrets)
+        * DIRECT_CLOUD if non-sensitive
+    - routing_mode="auto": automatic 3-path privacy policy.
     """
     est_tokens = estimate_tokens(text)
     is_sensitive, pii_counts, scaling_needed = inspect_sensitivity(text, policies)
@@ -62,18 +66,124 @@ def decide_route(
     allow_masked = bool(policies.get("allow_masked_cloud_proxy", True))
     threshold = int(policies.get("local_token_threshold", 2500))
 
-    if force_local or global_airgap:
-        reason = "global_airgap_enforced" if global_airgap else "user_force_local"
+    mode = (routing_mode or "auto").lower().strip()
+    if mode not in ("auto", "local", "cloud"):
+        mode = "auto"
+    if mode == "auto":
+        if force_local:
+            mode = "local"
+        elif force_cloud:
+            mode = "cloud"
+
+    if global_airgap:
+        if mode == "cloud":
+            return RouteDecision(
+                route_path="BLOCKED",
+                reason="global_airgap_blocks_cloud",
+                is_sensitive=is_sensitive,
+                estimated_tokens=est_tokens,
+                pii_counts=pii_counts,
+                scaling_needed=scaling_needed,
+                local_nodes_online=local_nodes_online,
+                cloud_provider_ready=cloud_provider_ready,
+                details={"threshold": threshold, "global_airgap": True, "airgap_blocked": True, "routing_mode": mode},
+            )
         return RouteDecision(
             route_path="LOCAL_LAN",
-            reason=reason,
+            reason="global_airgap_enforced",
             is_sensitive=is_sensitive,
             estimated_tokens=est_tokens,
             pii_counts=pii_counts,
             scaling_needed=scaling_needed,
             local_nodes_online=local_nodes_online,
             cloud_provider_ready=cloud_provider_ready,
-            details={"threshold": threshold, "global_airgap": global_airgap},
+            details={"threshold": threshold, "global_airgap": True, "routing_mode": mode},
+        )
+
+    if mode == "local":
+        return RouteDecision(
+            route_path="LOCAL_LAN",
+            reason="user_force_local",
+            is_sensitive=is_sensitive,
+            estimated_tokens=est_tokens,
+            pii_counts=pii_counts,
+            scaling_needed=scaling_needed,
+            local_nodes_online=local_nodes_online,
+            cloud_provider_ready=cloud_provider_ready,
+            details={"threshold": threshold, "global_airgap": False, "routing_mode": mode},
+        )
+
+    if mode == "cloud":
+        if not cloud_provider_ready:
+            return RouteDecision(
+                route_path="BLOCKED",
+                reason="cloud_provider_not_configured",
+                is_sensitive=is_sensitive,
+                estimated_tokens=est_tokens,
+                pii_counts=pii_counts,
+                scaling_needed=scaling_needed,
+                local_nodes_online=local_nodes_online,
+                cloud_provider_ready=False,
+                details={"threshold": threshold, "global_airgap": False, "routing_mode": mode},
+            )
+        if is_sensitive:
+            if allow_masked:
+                return RouteDecision(
+                    route_path="MASKED_CLOUD_PROXY",
+                    reason="user_cloud_masked_proxy",
+                    is_sensitive=True,
+                    estimated_tokens=est_tokens,
+                    pii_counts=pii_counts,
+                    scaling_needed=scaling_needed,
+                    local_nodes_online=local_nodes_online,
+                    cloud_provider_ready=True,
+                    details={"threshold": threshold, "routing_mode": mode},
+                )
+            return RouteDecision(
+                route_path="BLOCKED",
+                reason="masked_cloud_proxy_disabled",
+                is_sensitive=True,
+                estimated_tokens=est_tokens,
+                pii_counts=pii_counts,
+                scaling_needed=scaling_needed,
+                local_nodes_online=local_nodes_online,
+                cloud_provider_ready=True,
+                details={"threshold": threshold, "routing_mode": mode},
+            )
+        if allow_direct:
+            return RouteDecision(
+                route_path="DIRECT_CLOUD",
+                reason="user_cloud_direct",
+                is_sensitive=False,
+                estimated_tokens=est_tokens,
+                pii_counts={},
+                scaling_needed=False,
+                local_nodes_online=local_nodes_online,
+                cloud_provider_ready=True,
+                details={"threshold": threshold, "routing_mode": mode},
+            )
+        if allow_masked:
+            return RouteDecision(
+                route_path="MASKED_CLOUD_PROXY",
+                reason="user_cloud_masked_fallback",
+                is_sensitive=False,
+                estimated_tokens=est_tokens,
+                pii_counts={},
+                scaling_needed=False,
+                local_nodes_online=local_nodes_online,
+                cloud_provider_ready=True,
+                details={"threshold": threshold, "routing_mode": mode},
+            )
+        return RouteDecision(
+            route_path="BLOCKED",
+            reason="direct_cloud_disabled",
+            is_sensitive=False,
+            estimated_tokens=est_tokens,
+            pii_counts={},
+            scaling_needed=False,
+            local_nodes_online=local_nodes_online,
+            cloud_provider_ready=True,
+            details={"threshold": threshold, "routing_mode": mode},
         )
 
     if not is_sensitive:

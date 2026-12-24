@@ -6,15 +6,21 @@ import re
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile, status
 
 from gateway.app import config
+from gateway.app.services.ocr_engine import (
+    normalize_arabic_digits,
+    render_pdf_page_to_temp_image,
+    run_ocr_on_image,
+)
 from gateway.app.services.privacy_router import estimate_tokens
 
-ALLOWED_EXTENSIONS = {".txt", ".md", ".csv", ".pdf", ".docx", ".xlsx"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+ALLOWED_EXTENSIONS = {".txt", ".md", ".csv", ".pdf", ".docx", ".xlsx"} | IMAGE_EXTENSIONS
 
 
 @dataclass
@@ -27,6 +33,9 @@ class EphemeralAttachment:
     extracted_chars: int
     estimated_tokens: int
     created_at: float
+    ocr_confidence: float | None = None
+    ocr_engine: str = ""
+    ocr_warnings: list[str] = field(default_factory=list)
 
 
 _ATTACHMENT_STORE: dict[str, EphemeralAttachment] = {}
@@ -44,9 +53,7 @@ def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> s
     """Normalize PDF Unicode/Arabic Presentation Forms and clean multi-column spacing."""
     if not raw_text:
         return ""
-    # NFKC converts Arabic Presentation Forms (FB50-FDFF / FE70-FEFF) to clean standard Arabic
     text = unicodedata.normalize("NFKC", raw_text)
-    # Remove null bytes and non-printable control chars except \n and \t
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -57,7 +64,6 @@ def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> s
             cleaned_lines.append("")
             continue
         if preserve_columns:
-            # Preserve horizontal multi-column alignment from PDF layout mode cleanly
             stripped = re.sub(r"[ \t]{3,}", " | ", stripped)
             stripped = re.sub(r"[ \t]{2}", " ", stripped)
         else:
@@ -66,15 +72,19 @@ def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> s
 
     joined = "\n".join(cleaned_lines)
     joined = re.sub(r"\n{3,}", "\n\n", joined)
-    return joined.strip()
+    return normalize_arabic_digits(joined.strip())
 
 
-def _extract_pdf(path: Path) -> str:
+def _extract_pdf_with_meta(path: Path) -> tuple[str, float | None, str, list[str]]:
     from pypdf import PdfReader
 
     reader = PdfReader(str(path))
     pages: list[str] = []
-    for idx, page in enumerate(reader.pages, start=1):
+    ocr_confs: list[float] = []
+    ocr_engine = ""
+    ocr_warnings: list[str] = []
+
+    for idx, page in enumerate(reader.pages):
         txt = ""
         used_layout = False
         try:
@@ -87,9 +97,24 @@ def _extract_pdf(path: Path) -> str:
             used_layout = False
 
         cleaned = _clean_extracted_text(txt, preserve_columns=used_layout)
+        # Scanned PDF detection: fewer than 40 chars triggers local OCR
+        if len(cleaned) < 40:
+            tmp_img = render_pdf_page_to_temp_image(path, idx)
+            if tmp_img is not None:
+                try:
+                    ocr_res = run_ocr_on_image(tmp_img)
+                    if ocr_res["text"]:
+                        cleaned = ocr_res["text"]
+                        ocr_engine = ocr_res["engine_used"]
+                        ocr_confs.append(float(ocr_res["avg_confidence"]))
+                        ocr_warnings.extend(ocr_res["warnings"])
+                finally:
+                    tmp_img.unlink(missing_ok=True)
         if cleaned:
-            pages.append(f"[Page {idx}]\n{cleaned}")
-    return "\n\n".join(pages)
+            pages.append(f"[Page {idx + 1}]\n{cleaned}")
+
+    avg_conf = round(sum(ocr_confs) / len(ocr_confs), 1) if ocr_confs else None
+    return "\n\n".join(pages), avg_conf, ocr_engine, ocr_warnings
 
 
 def _extract_docx(path: Path) -> str:
@@ -131,30 +156,48 @@ def _extract_xlsx(path: Path) -> str:
     return "\n\n".join(sheets_text)
 
 
-def extract_text_from_file(path: Path, ext: str) -> str:
+def extract_text_and_meta(path: Path, ext: str) -> tuple[str, float | None, str, list[str]]:
     ext = ext.lower()
     if ext in (".txt", ".md", ".csv"):
-        return _clean_extracted_text(path.read_text(encoding="utf-8", errors="replace"))
+        return _clean_extracted_text(path.read_text(encoding="utf-8", errors="replace")), None, "", []
     if ext == ".pdf":
-        return _extract_pdf(path)
+        return _extract_pdf_with_meta(path)
     if ext == ".docx":
-        return _extract_docx(path)
+        return _extract_docx(path), None, "", []
     if ext == ".xlsx":
-        return _extract_xlsx(path)
+        return _extract_xlsx(path), None, "", []
+    if ext in IMAGE_EXTENSIONS:
+        ocr_res = run_ocr_on_image(path)
+        body = ocr_res["text"]
+        if ocr_res["markdown_tables"]:
+            body = f"{body}\n\n[Extracted Tables]\n" + "\n\n".join(ocr_res["markdown_tables"])
+        return body, float(ocr_res["avg_confidence"]), str(ocr_res["engine_used"]), list(ocr_res["warnings"])
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported file type: {ext}")
 
 
+def extract_text_from_file(path: Path, ext: str) -> str:
+    txt, _, _, _ = extract_text_and_meta(path, ext)
+    return txt
+
+
 def format_attached_documents(attachments: list[EphemeralAttachment]) -> str:
-    """Wrap extracted document content in explicit XML tags so LLMs always read the attached text."""
+    """Wrap extracted document content in explicit XML tags including OCR confidence if applicable."""
     blocks: list[str] = []
     for att in attachments:
         safe_name = att.filename.replace('"', "'")
+        attrs = [
+            f'filename="{safe_name}"',
+            f'chars="{att.extracted_chars}"',
+            f'tokens="{att.estimated_tokens}"',
+        ]
+        if att.ocr_confidence is not None:
+            attrs.append(f'ocr_confidence="{att.ocr_confidence}"')
+        if att.ocr_engine:
+            attrs.append(f'ocr_engine="{att.ocr_engine}"')
         body = att.extracted_text.strip() or "[No extractable text found in document]"
-        blocks.append(
-            f'<ATTACHED_DOCUMENT filename="{safe_name}" chars="{att.extracted_chars}" tokens="{att.estimated_tokens}">\n'
-            f"{body}\n"
-            f"</ATTACHED_DOCUMENT>"
-        )
+        if att.ocr_confidence is not None and att.ocr_confidence < 75.0:
+            body = f"[WARNING: LOW OCR CONFIDENCE ({att.ocr_confidence}%). Flag uncertain digits.]\n{body}"
+        blocks.append(f"<ATTACHED_DOCUMENT {' '.join(attrs)}>\n{body}\n</ATTACHED_DOCUMENT>")
     return "\n\n".join(blocks)
 
 
@@ -178,7 +221,7 @@ async def parse_and_stage_upload(upload: UploadFile, user_id: str) -> EphemeralA
     tmp_path = config.UPLOADS_TMP_DIR / f"{uuid.uuid4().hex}{ext}"
     try:
         tmp_path.write_bytes(raw)
-        extracted = extract_text_from_file(tmp_path, ext)
+        extracted, ocr_conf, ocr_eng, ocr_warns = extract_text_and_meta(tmp_path, ext)
     except HTTPException:
         raise
     except Exception as exc:
@@ -187,7 +230,6 @@ async def parse_and_stage_upload(upload: UploadFile, user_id: str) -> EphemeralA
             detail=f"Could not parse file '{filename}': {exc}",
         ) from exc
     finally:
-        # Immediate deletion of raw uploaded file from disk
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
@@ -203,6 +245,9 @@ async def parse_and_stage_upload(upload: UploadFile, user_id: str) -> EphemeralA
         extracted_chars=len(extracted),
         estimated_tokens=estimate_tokens(extracted),
         created_at=time.time(),
+        ocr_confidence=ocr_conf,
+        ocr_engine=ocr_eng,
+        ocr_warnings=ocr_warns,
     )
     _ATTACHMENT_STORE[att_id] = att
     return att

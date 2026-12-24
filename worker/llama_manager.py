@@ -145,6 +145,15 @@ class LlamaServerManager:
             "-t",
             str(plan.threads),
         ]
+        # Optional Vision mmproj attachment when running multimodal GGUFs
+        mmproj_candidates = [
+            MODELS_DIR / "mmproj-F16.gguf",
+            MODELS_DIR / f"{model_path.stem}.mmproj.gguf",
+        ]
+        for mm in mmproj_candidates:
+            if "vl" in model_path.name.lower() and mm.exists():
+                cmd.extend(["--mmproj", str(mm)])
+                break
 
         creation_flags = 0x08000000 if platform.system() == "Windows" else 0  # CREATE_NO_WINDOW
         proc = subprocess.Popen(

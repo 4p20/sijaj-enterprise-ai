@@ -619,6 +619,19 @@ class LocalRuntimeManager:
             "-t",
             str(plan.threads),
         ]
+        # Pass --mmproj automatically for Vision-capable GGUF models
+        try:
+            with db_session() as conn:
+                mrow = conn.execute(
+                    "SELECT is_vision, mmproj_filename FROM models WHERE filename = ? LIMIT 1",
+                    (label_name,),
+                ).fetchone()
+            if mrow and mrow["is_vision"] and mrow["mmproj_filename"]:
+                mm_path = config.MODELS_CACHE_DIR / Path(mrow["mmproj_filename"]).name
+                if mm_path.exists():
+                    cmd.extend(["--mmproj", str(mm_path)])
+        except Exception:
+            pass
         creation_flags = 0x08000000 if platform.system() == "Windows" else 0
         proc = subprocess.Popen(
             cmd,

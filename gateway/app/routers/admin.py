@@ -5,16 +5,19 @@ import uuid
 from collections import defaultdict
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 
 from gateway.app.db import db_session, load_all_policies, save_policies, utc_now_iso
 from gateway.app.models_schema import (
     DryRunRequest,
+    KnowledgeSearchRequest,
     ModelAddRequest,
     PolicyUpdateRequest,
     ProviderCreateRequest,
     ProviderUpdateRequest,
+    ResolveHfRepoRequest,
     RpcCommandRequest,
+    ToolCalculateRequest,
 )
 from gateway.app.security import (
     decrypt_secret,
@@ -24,13 +27,25 @@ from gateway.app.security import (
 )
 from gateway.app.services.audit import export_audit_csv, log_audit_event, query_audit_logs
 from gateway.app.services.cloud_client import test_provider_connection
+from gateway.app.services.doc_parser import parse_and_stage_upload
+from gateway.app.services.domain_tools import dispatch_tool
+from gateway.app.services.local_runtime import local_runtime
+from gateway.app.services.model_advisor import advise_catalog, resolve_hf_repo_ggufs
 from gateway.app.services.model_cache import (
     list_all_download_progress,
     start_model_download,
     sync_cache_flags,
 )
+from gateway.app.services.ocr_engine import get_ocr_status
 from gateway.app.services.pii_engine import LeakDetectedError, RedactionVault
 from gateway.app.services.privacy_router import decide_route, prepare_masked_payload
+from gateway.app.services.rag_engine import (
+    delete_knowledge_doc,
+    hybrid_search,
+    index_document,
+    list_knowledge_docs,
+    toggle_knowledge_doc,
+)
 from gateway.app.services.rpc_helper import generate_rpc_commands
 from gateway.app.services.scheduler import scheduler
 from gateway.app.services.stream_rehydrator import rehydrate_full_text
@@ -368,11 +383,142 @@ def list_models(_admin: dict[str, Any] = Depends(require_admin)) -> list[dict[st
     for r in rows:
         item = dict(r)
         item["is_moe"] = bool(item.get("is_moe", 0))
+        item["is_vision"] = bool(item.get("is_vision", 0))
         item["is_cached"] = bool(item.get("is_cached", 0))
         item["is_default_local"] = bool(item.get("is_default_local", 0))
         item["download_progress"] = progress_map.get(item["id"])
         out.append(item)
     return out
+
+
+@router.get("/models/advisor")
+def models_advisor(
+    node_id: str | None = Query(default=None),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    sync_cache_flags()
+    progress_map = list_all_download_progress()
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM models ORDER BY family ASC, size_bytes ASC").fetchall()
+    models = []
+    for r in rows:
+        item = dict(r)
+        item["is_moe"] = bool(item.get("is_moe", 0))
+        item["is_vision"] = bool(item.get("is_vision", 0))
+        item["is_cached"] = bool(item.get("is_cached", 0))
+        item["is_default_local"] = bool(item.get("is_default_local", 0))
+        item["download_progress"] = progress_map.get(item["id"])
+        models.append(item)
+
+    if node_id and node_id != "local-self":
+        nodes = scheduler.list_nodes()
+        target_node = next((n for n in nodes if n["id"] == node_id), None)
+        if not target_node:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Node not found.")
+        target_hw = target_node
+        target_label = target_node["display_name"]
+    else:
+        target_hw = local_runtime.detect_hardware()
+        target_label = f"{target_hw.get('hostname', 'This PC')} (This Host)"
+
+    advised = advise_catalog(models, target_hw)
+    return {
+        "target_label": target_label,
+        "hardware": {
+            "gpu_name": target_hw.get("gpu_name", "CPU"),
+            "backend": target_hw.get("backend", "cpu"),
+            "vram_total_mb": int(target_hw.get("vram_total_mb") or 0),
+            "ram_total_mb": int(target_hw.get("ram_total_mb") or 0),
+        },
+        "models": advised,
+    }
+
+
+@router.post("/models/resolve-hf")
+async def resolve_hf_model(
+    payload: ResolveHfRepoRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    try:
+        return await resolve_hf_repo_ggufs(payload.repo_or_url)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)[:250]) from exc
+
+
+@router.post("/tools/test")
+def admin_test_tool(
+    payload: ToolCalculateRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    try:
+        return dispatch_tool(payload.tool, payload.params)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/ocr/status")
+def admin_ocr_status(_admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return get_ocr_status()
+
+
+@router.get("/knowledge")
+def admin_list_knowledge(_admin: dict[str, Any] = Depends(require_admin)) -> list[dict[str, Any]]:
+    return list_knowledge_docs()
+
+
+@router.post("/knowledge/upload", status_code=status.HTTP_201_CREATED)
+async def admin_upload_knowledge(
+    file: UploadFile = File(...),
+    title: str = Query(default=""),
+    admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    att = await parse_and_stage_upload(file, admin["id"])
+    doc = index_document(
+        title=title.strip() or att.filename,
+        filename=att.filename,
+        text=att.extracted_text,
+        source_type="upload",
+        created_by=admin["username"],
+    )
+    log_audit_event(
+        action="KNOWLEDGE_DOC_UPLOADED",
+        user_id=admin["id"],
+        username=admin["username"],
+        status="ok",
+        detail_safe=f"doc={att.filename} chunks={doc['chunk_count']}",
+    )
+    return doc
+
+
+@router.patch("/knowledge/{doc_id}/toggle")
+def admin_toggle_knowledge(doc_id: str, _admin: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    updated = toggle_knowledge_doc(doc_id)
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    return updated
+
+
+@router.delete("/knowledge/{doc_id}")
+def admin_delete_knowledge(doc_id: str, admin: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
+    ok = delete_knowledge_doc(doc_id)
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    log_audit_event(
+        action="KNOWLEDGE_DOC_DELETED",
+        user_id=admin["id"],
+        username=admin["username"],
+        status="ok",
+        detail_safe=f"doc_id={doc_id[:8]}",
+    )
+    return {"status": "deleted"}
+
+
+@router.post("/knowledge/search")
+def admin_search_knowledge(
+    payload: KnowledgeSearchRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> list[dict[str, Any]]:
+    return hybrid_search(payload.query, top_k=payload.top_k)
 
 
 @router.post("/models", status_code=status.HTTP_201_CREATED)
@@ -390,8 +536,9 @@ def add_custom_model(
             INSERT INTO models (
                 id, slug, display_name, filename, quantization, params_label, is_moe,
                 size_bytes, min_ram_gb, min_vram_gb, download_url, sha256,
-                is_cached, is_default_local, tier
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                is_cached, is_default_local, tier, family, active_params_label,
+                is_vision, mmproj_filename, mmproj_url, arabic_score, quality_tier, supports_local
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 mid,
@@ -407,6 +554,13 @@ def add_custom_model(
                 payload.download_url,
                 payload.sha256,
                 payload.tier,
+                payload.family,
+                payload.active_params_label or payload.params_label,
+                1 if payload.is_vision else 0,
+                payload.mmproj_filename,
+                payload.mmproj_url,
+                payload.arabic_score,
+                payload.quality_tier,
             ),
         )
         row = conn.execute("SELECT * FROM models WHERE id = ?", (mid,)).fetchone()

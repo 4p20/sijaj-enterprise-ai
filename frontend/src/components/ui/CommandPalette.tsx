@@ -58,6 +58,7 @@ export const CommandPalette: React.FC = () => {
         { sec: "overview", label: `${t("adminConsole")} — ${t("navOverview")}`, icon: <Activity size={15} strokeWidth={1.5} /> },
         { sec: "fleet", label: `${t("adminConsole")} — ${t("navFleet")}`, icon: <Server size={15} strokeWidth={1.5} /> },
         { sec: "models", label: `${t("adminConsole")} — ${t("navModels")}`, icon: <Cpu size={15} strokeWidth={1.5} /> },
+        { sec: "knowledge", label: `${t("adminConsole")} — ${t("navKnowledge")}`, icon: <FileText size={15} strokeWidth={1.5} /> },
         { sec: "privacy", label: `${t("adminConsole")} — ${t("navPrivacy")}`, icon: <Shield size={15} strokeWidth={1.5} /> },
         { sec: "providers", label: `${t("adminConsole")} — ${t("navProviders")}`, icon: <Cloud size={15} strokeWidth={1.5} /> },
         { sec: "audit", label: `${t("adminConsole")} — ${t("navAudit")}`, icon: <FileText size={15} strokeWidth={1.5} /> },

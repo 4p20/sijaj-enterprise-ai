@@ -2,6 +2,7 @@ import React from "react";
 import {
   Activity,
   ArrowLeft,
+  BookOpen,
   Cloud,
   Command,
   Cpu,
@@ -18,6 +19,7 @@ import { SiyajLogo } from "../ui/SiyajLogo";
 import { AdminOverview } from "../../pages/admin/Overview";
 import { AdminFleet } from "../../pages/admin/Fleet";
 import { AdminModels } from "../../pages/admin/Models";
+import { AdminKnowledgeBase } from "../../pages/admin/KnowledgeBase";
 import { AdminPrivacy } from "../../pages/admin/Privacy";
 import { AdminProviders } from "../../pages/admin/Providers";
 import { AdminAuditLogs } from "../../pages/admin/AuditLogs";
@@ -41,6 +43,7 @@ export const AdminLayout: React.FC = () => {
     { id: "overview", label: t("navOverview"), icon: <Activity size={15} strokeWidth={1.5} /> },
     { id: "fleet", label: t("navFleet"), icon: <Server size={15} strokeWidth={1.5} /> },
     { id: "models", label: t("navModels"), icon: <Cpu size={15} strokeWidth={1.5} /> },
+    { id: "knowledge", label: t("navKnowledge"), icon: <BookOpen size={15} strokeWidth={1.5} /> },
     { id: "privacy", label: t("navPrivacy"), icon: <Shield size={15} strokeWidth={1.5} /> },
     { id: "providers", label: t("navProviders"), icon: <Cloud size={15} strokeWidth={1.5} /> },
     { id: "audit", label: t("navAudit"), icon: <FileText size={15} strokeWidth={1.5} /> },
@@ -54,6 +57,8 @@ export const AdminLayout: React.FC = () => {
         return <AdminFleet />;
       case "models":
         return <AdminModels />;
+      case "knowledge":
+        return <AdminKnowledgeBase />;
       case "privacy":
         return <AdminPrivacy />;
       case "providers":

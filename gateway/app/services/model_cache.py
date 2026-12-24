@@ -65,7 +65,14 @@ def sync_cache_flags() -> None:
                 conn.execute("UPDATE models SET is_cached = 0 WHERE id = ?", (row["id"],))
 
 
-async def _download_model_worker(model_id: str, filename: str, url: str, expected_sha256: str) -> None:
+async def _download_model_worker(
+    model_id: str,
+    filename: str,
+    url: str,
+    expected_sha256: str,
+    mmproj_filename: str = "",
+    mmproj_url: str = "",
+) -> None:
     safe_name = Path(filename).name
     dest = config.MODELS_CACHE_DIR / safe_name
     part = config.MODELS_CACHE_DIR / f"{safe_name}.part"
@@ -120,6 +127,21 @@ async def _download_model_worker(model_id: str, filename: str, url: str, expecte
             raise RuntimeError("SHA-256 checksum mismatch for downloaded model.")
 
         part.replace(dest)
+
+        # Download companion mmproj file for Vision GGUF models
+        if mmproj_url and mmproj_filename:
+            mm_dest = config.MODELS_CACHE_DIR / Path(mmproj_filename).name
+            if not mm_dest.exists():
+                mm_part = config.MODELS_CACHE_DIR / f"{Path(mmproj_filename).name}.part"
+                async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60.0, connect=20.0)) as client:
+                    async with client.stream("GET", mmproj_url) as mm_resp:
+                        if mm_resp.status_code < 400:
+                            with mm_part.open("wb") as mfh:
+                                async for chunk in mm_resp.aiter_bytes(chunk_size=1024 * 1024):
+                                    if chunk:
+                                        mfh.write(chunk)
+                            mm_part.replace(mm_dest)
+
         final_size = dest.stat().st_size
         with db_session() as conn:
             conn.execute(
@@ -145,12 +167,15 @@ def start_model_download(model_id: str) -> dict[str, Any]:
     if cur and cur.status in ("downloading", "verifying"):
         return get_download_progress(model_id) or {}
 
+    row_keys = set(row.keys())
     asyncio.create_task(
         _download_model_worker(
             model_id=row["id"],
             filename=row["filename"],
             url=row["download_url"],
             expected_sha256=row["sha256"] or "",
+            mmproj_filename=(row["mmproj_filename"] or "") if "mmproj_filename" in row_keys else "",
+            mmproj_url=(row["mmproj_url"] or "") if "mmproj_url" in row_keys else "",
         )
     )
     return {

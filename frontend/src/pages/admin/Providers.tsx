@@ -113,6 +113,30 @@ export const AdminProviders: React.FC = () => {
 
       {showForm && (
         <form onSubmit={handleCreate} className="bg-surface border border-subtle rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-subtle text-[11px]">
+            <span className="text-txtmuted font-mono uppercase">Quick Presets:</span>
+            {[
+              { label: "OpenAI", type: "openai_compatible" as const, url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+              { label: "Anthropic", type: "anthropic" as const, url: "https://api.anthropic.com", model: "claude-3-5-sonnet-20241022" },
+              { label: "Gemini", type: "gemini" as const, url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash" },
+              { label: t("kimiPreset"), type: "openai_compatible" as const, url: "https://api.moonshot.ai/v1", model: "moonshot-v1-auto" },
+              { label: "DeepSeek API", type: "openai_compatible" as const, url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+            ].map((pr) => (
+              <button
+                key={pr.label}
+                type="button"
+                onClick={() => {
+                  setName(pr.label);
+                  setProviderType(pr.type);
+                  setBaseUrl(pr.url);
+                  setModelName(pr.model);
+                }}
+                className="px-2 py-1 rounded border border-subtle bg-elevated text-txtsecondary hover:text-txtprimary hover:border-strong"
+              >
+                {pr.label}
+              </button>
+            ))}
+          </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <input
               required

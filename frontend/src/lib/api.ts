@@ -23,13 +23,20 @@ export interface Conversation {
   updated_at: string;
 }
 
+export type RoutingMode = "auto" | "local" | "cloud";
+export type DomainMode = "general" | "finance" | "logistics" | "contracts";
+
 export interface AttachmentMeta {
   id: string;
   filename: string;
   size_bytes: number;
   tokens: number;
+  chars?: number;
   is_sensitive?: boolean;
   pii_counts?: Record<string, number>;
+  ocr_confidence?: number | null;
+  ocr_engine?: string;
+  preview_url?: string;
 }
 
 export interface ChatMessage {
@@ -48,6 +55,9 @@ export interface ChatMessage {
   extracted_chars?: number;
   extracted_tokens?: number;
   attached_files?: number;
+  verified_tools?: string[];
+  rag_sources?: string[];
+  ocr_confidence?: number | null;
   ttft_ms?: number;
   tokens_per_sec?: number;
   prompt_tokens?: number;
@@ -137,14 +147,47 @@ export interface CloudProvider {
   created_at: string;
 }
 
+export interface ModelAdvisorInfo {
+  memory_fit: "VRAM_FIT" | "HYBRID_FIT" | "CPU_ONLY" | "TOO_LARGE";
+  fit_status: "optimal" | "good" | "tight" | "unsupported";
+  required_gb: number;
+  est_speed_band: string;
+  quality_tier: string;
+  arabic_score: number;
+  load_balance_score: number;
+  overall_score: number;
+  recommendation_tag_ar: string;
+  recommendation_tag_en: string;
+  short_reason_ar: string;
+  short_reason_en: string;
+  is_best_overall: boolean;
+  is_estimate: boolean;
+}
+
+export interface KnowledgeDoc {
+  id: string;
+  title: string;
+  filename: string;
+  source_type: string;
+  is_active: boolean;
+  chunk_count: number;
+  char_count: number;
+  created_by: string;
+  created_at: string;
+}
+
 export interface ModelCatalogItem {
   id: string;
   slug: string;
   display_name: string;
   filename: string;
+  family?: string;
   quantization: string;
   params_label: string;
+  active_params_label?: string;
   is_moe: boolean;
+  is_vision?: boolean;
+  mmproj_filename?: string;
   size_bytes: number;
   min_ram_gb: number;
   min_vram_gb: number;
@@ -152,7 +195,10 @@ export interface ModelCatalogItem {
   sha256: string;
   is_cached: boolean;
   is_default_local: boolean;
+  arabic_score?: number;
+  quality_tier?: string;
   tier: "eco" | "balanced" | "reasoning";
+  advisor?: ModelAdvisorInfo;
   download_progress?: {
     status: string;
     downloaded_bytes: number;
@@ -258,7 +304,10 @@ export async function streamChatMessage(
   body: {
     conversation_id: string;
     content: string;
+    routing_mode: RoutingMode;
     force_local: boolean;
+    force_cloud?: boolean;
+    domain_mode: DomainMode;
     attachment_ids: string[];
     model_slug?: string | null;
     preferred_node_id?: string | null;
