@@ -30,6 +30,7 @@ from gateway.app.services.domain_tools import (
     dispatch_tool,
     format_verified_calculations_xml,
 )
+from gateway.app.services.linear_scaler import generate_scaling_factor
 from gateway.app.services.pii_engine import (
     LeakDetectedError,
     RedactionVault,
@@ -414,6 +415,12 @@ async def send_chat_message(
                             masked_messages.append({"role": hm["role"], "content": masked_hist})
                         masked_current, vault = prepare_masked_payload(full_user_input, policies, vault=vault)
                         if verified_tools:
+                            if (
+                                policies.get("pii_rules", {}).get("financial_scaling", True)
+                                and not vault.scaling_applied
+                            ):
+                                vault.k_factor = vault.k_factor or generate_scaling_factor()
+                                vault.scaling_applied = True
                             scaled_calc_xml = format_verified_calculations_xml(
                                 verified_results,
                                 tools_used=verified_tools,

@@ -360,3 +360,177 @@ def test_scheduler_releases_node_on_cancellation():
     with db_session() as conn:
         row = conn.execute("SELECT active_jobs FROM nodes WHERE id = 'n-cancel'").fetchone()
         assert row["active_jobs"] == 0
+
+
+def test_column_classifier_word_boundaries_and_term_resolution():
+    from gateway.app.services.linear_scaler import _classify_column
+
+    vault = RedactionVault()
+    t_en = vault.register("TERM", "Salary")
+    t_ar = vault.register("TERM", "راتب")
+    try:
+        # Word-boundary precision: "id" must NOT match "paid"/"ebitda", "rate" must NOT match "corporate"
+        for fin_hdr in (
+            "Paid",
+            "EBITDA",
+            "COGS",
+            "COGS_SAR",
+            "Revenue_SAR",
+            "OpEx_SAR",
+            "Payroll_SAR",
+            f"Basic {t_en}",
+            f"ال{t_ar} الأساسي",
+            "المكافآت",
+            "بدل السكن",
+            "بدل النقل",
+            "VAT Amount",
+            "Tax Amount",
+        ):
+            assert _classify_column(fin_hdr, vault) == "financial", f"Expected financial for: {fin_hdr}"
+
+        for forb_hdr in (
+            "Employee_ID",
+            "Quantity_Units",
+            "Net Margin (%)",
+            "VAT Rate %",
+            "Tax ID",
+            "Year",
+            "عدد الوحدات",
+            "نسبة الضريبة",
+        ):
+            assert _classify_column(forb_hdr, vault) == "forbidden", f"Expected forbidden for: {forb_hdr}"
+    finally:
+        vault.wipe()
+
+
+def test_table1_branches_and_table2_payroll_scaling_invariant_k_0400492(tmp_path):
+    import re
+    from gateway.app.services.doc_parser import extract_text_from_file
+    from tests.test_sijaj import _build_minimal_financial_pdf
+
+    k = 0.400492
+
+    def _assert_roundtrip(label: str, doc_text: str, must_scale: list[int], must_keep: list[str]) -> None:
+        vault = RedactionVault(k_factor=k)
+        masked, vault = prepare_masked_payload(doc_text, dict(DEFAULT_POLICIES), vault=vault)
+        try:
+            assert vault.scaling_applied is True, f"[{label}] scaling_applied must be True"
+            assert vault.k_factor == k
+
+            # ZERO raw monetary figures may survive unscaled outbound
+            for val in must_scale:
+                formatted = f"{val:,}"
+                raw_plain = str(val)
+                assert formatted not in masked, f"[{label}] Unscaled {formatted} leaked in:\n{masked}"
+                assert not re.search(rf"(?<![\d.]){re.escape(raw_plain)}(?![\d.])", masked), (
+                    f"[{label}] Unscaled {raw_plain} leaked in:\n{masked}"
+                )
+
+            # Verify every expected monetary value is encoded as [AMT:val*k] within < 1e-4 relative error
+            amt_vals = [float(x) for x in re.findall(r"\[AMT:([-+]?\d+(?:\.\d+)?)\]", masked)]
+            assert amt_vals, f"[{label}] Expected [AMT:...] tags in:\n{masked}"
+            for val in must_scale:
+                expected_scaled = val * k
+                assert any(abs(a - expected_scaled) / max(1.0, expected_scaled) < 1e-4 for a in amt_vals), (
+                    f"[{label}] Missing scaled tag for {val} (~{expected_scaled:.4f}) in {amt_vals[:20]}"
+                )
+
+            # Verify non-monetary values (years, units, percentages) are NOT wrapped in [AMT:...]
+            for keep in must_keep:
+                assert keep in masked, f"[{label}] Non-monetary value '{keep}' missing from:\n{masked}"
+                assert f"[AMT:{keep}]" not in masked, f"[{label}] Non-monetary '{keep}' wrongly scaled!"
+
+            # Re-hydration via StreamRehydrator recovers EXACT original integers (< 0.01% error)
+            restored = rehydrate_full_text(masked, vault)
+            for val in must_scale:
+                expected_str = f"{val:,}"
+                assert expected_str in restored, f"[{label}] Failed to restore exact '{expected_str}' in:\n{restored}"
+                # Ensure NO 1/k inflation (~2.4969x)
+                inflated_prefix = f"{int(val / k):,}"[:4]
+                if inflated_prefix != expected_str[:4]:
+                    assert inflated_prefix not in restored, (
+                        f"[{label}] Found 1/k inflated value starting with {inflated_prefix} in:\n{restored}"
+                    )
+        finally:
+            vault.wipe()
+
+    # Variant 1: Pipe-separated multi-page tables with blank lines & [Page 2] break, NO SAR per cell
+    v1_text = """Table 1 - Branches Performance (2026)
+Branch_Name | Year | Revenue | COGS | OpEx | Payroll | Quantity_Units | Net Margin (%)
+Jeddah_Ops | 2026 | 4,000,000 | 1,750,000 | 550,000 | 430,000 | 1,200 | 31.75%
+Riyadh_Hub | 2026 | 3,000,000 | 1,300,000 | 420,000 | 475,000 | 850 | 26.83%
+
+[Page 2]
+Dammam_Port | 2026 | 2,000,000 | 880,000 | 260,000 | 260,000 | 600 | 30.00%
+Yanbu_Terminal | 2026 | 1,000,000 | 440,000 | 130,000 | 130,000 | 350 | 30.00%
+
+Table 2 - Monthly Payroll Schedule
+Employee_ID | Employee Name | Basic Salary | Housing Allowance | Transport Allowance | Bonus | Deductions | Net Salary
+1084729361 | Tariq Alharbi | 28,000 | 7,000 | 2,500 | 5,000 | 2,800 | 39,700
+1092837465 | Khalid Alotaibi | 22,000 | 5,500 | 2,000 | 3,000 | 2,200 | 30,300
+
+Table 3 - Tax Invoices
+Invoice #INV-100: subtotal 3,650,000 SAR, VAT 15%, gross total 4,197,500 SAR.
+"""
+    _assert_roundtrip(
+        "pipe_multipage",
+        v1_text,
+        must_scale=[4000000, 3000000, 2000000, 1000000, 1750000, 28000, 39700, 22000, 30300, 3650000, 4197500],
+        must_keep=["2026", "1,200", "850", "600", "350", "31.75%", "15%"],
+    )
+
+    # Variant 2: Single-space header + pipe-separated rows (exact pypdf Case 10b mismatch!)
+    v2_text = """Branch_Name Revenue_SAR COGS_SAR OpEx_SAR Payroll_SAR Quantity_Units
+Jeddah_Ops | 4,000,000 | 1,750,000 | 550,000 | 430,000 | 1200
+Riyadh_Hub | 3,000,000 | 1,300,000 | 420,000 | 475,000 | 850
+Dammam_Port | 2,000,000 | 880,000 | 260,000 | 260,000 | 600
+Yanbu_Terminal | 1,000,000 | 440,000 | 130,000 | 130,000 | 350
+"""
+    _assert_roundtrip(
+        "mismatched_delim",
+        v2_text,
+        must_scale=[4000000, 3000000, 2000000, 1000000, 1750000, 1300000, 880000, 440000],
+        must_keep=["1200", "850", "600", "350"],
+    )
+
+    # Variant 3: Single-space-separated Arabic/EN table rows with NO pipes and NO SAR per cell
+    v3_text = """الفرع السنة الإيرادات التكاليف صافي الربح الوحدات
+Jeddah_Ops 2026 4,000,000 2,730,000 1,270,000 1200
+Riyadh_Hub 2026 3,000,000 2,195,000 805,000 850
+
+الاسم الراتب الأساسي بدل السكن بدل النقل المكافآت صافي الراتب
+خالد العتيبي 28,000 7,000 2,500 5,000 42,500
+سعد الحربي 22,000 5,500 2,000 3,000 32,500
+"""
+    _assert_roundtrip(
+        "single_space_ar",
+        v3_text,
+        must_scale=[4000000, 2730000, 1270000, 3000000, 2195000, 805000, 28000, 42500, 22000, 32500],
+        must_keep=["2026", "1200", "850"],
+    )
+
+    # Variant 4: Real generated PDF extracted through doc_parser.extract_text_from_file()
+    pdf_rows = [
+        "Branch_Name  Revenue_SAR  COGS_SAR   OpEx_SAR  Payroll_SAR  Quantity_Units",
+        "Jeddah_Ops   4,000,000    1,750,000  550,000   430,000      1200",
+        "Riyadh_Hub   3,000,000    1,300,000  420,000   475,000      850",
+        "Dammam_Port  2,000,000    880,000    260,000   260,000      600",
+        "Yanbu_Term   1,000,000    440,000    130,000   130,000      350",
+        " ",
+        "Employee     Basic Salary  Housing  Bonus  Net Salary",
+        "Tariq Ali    28,000        7,000    5,000  40,000",
+        "Omar Saad    22,000        5,500    3,000  30,500",
+        "Invoice Total: 3,650,000 SAR plus 15% VAT = 4,197,500 SAR",
+    ]
+    pdf_path = tmp_path / "sijaj_3table_test.pdf"
+    pdf_path.write_bytes(_build_minimal_financial_pdf(pdf_rows))
+    extracted = extract_text_from_file(pdf_path, ".pdf")
+    tools, res, _ = detect_and_run_verified_calculations(extracted)
+    assert "income_statement" in tools
+    assert res["income_statement"]["totals"]["revenue"] == "10000000.00"
+    _assert_roundtrip(
+        "pdf_extracted",
+        extracted,
+        must_scale=[4000000, 3000000, 2000000, 1000000, 1750000, 28000, 40000, 22000, 30500, 3650000, 4197500],
+        must_keep=["1200", "850", "600", "350", "15%"],
+    )

@@ -64,8 +64,7 @@ def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> s
             cleaned_lines.append("")
             continue
         if preserve_columns:
-            stripped = re.sub(r"[ \t]{3,}", " | ", stripped)
-            stripped = re.sub(r"[ \t]{2}", " ", stripped)
+            stripped = re.sub(r"[ \t]{2,}", " | ", stripped)
         else:
             stripped = re.sub(r"[ \t]{2,}", " ", stripped)
         cleaned_lines.append(stripped)

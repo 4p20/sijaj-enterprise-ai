@@ -68,14 +68,16 @@ def build_enterprise_system_prompt(
         proxy_rules = (
             "PRIVACY PROXY TOKEN RULES (MANDATORY):\n"
             "1. Preserve every redacted entity placeholder such as [ORG_1], [ID_1], [IBAN_1], [VAT_1], [CR_1], "
-            "[PHONE_1], [EMAIL_1], [TERM_1] EXACTLY verbatim. Never modify, translate, split, or guess raw values.\n"
+            "[PHONE_1], [EMAIL_1], [PERSON_1], [TERM_1] EXACTLY verbatim. Never modify, translate, split, or guess raw values.\n"
         )
         if scaling_applied:
             proxy_rules += (
                 "2. Monetary figures are linearly scaled inside [AMT:number] tags.\n"
                 "3. Perform ALL math directly on the exact numbers inside [AMT:...].\n"
                 "4. NEVER abbreviate monetary outputs (NO 1.2M, NO 500K). Wrap EVERY monetary output in [AMT:exact_number].\n"
-                "5. NEVER wrap percentages (e.g. 25%), years (e.g. 2025), or unit counts in [AMT:...]."
+                "5. NEVER wrap percentages (e.g. 25%), years (e.g. 2025), or unit counts in [AMT:...].\n"
+                "6. ONLY wrap a number in [AMT:...] if it came from or was calculated from [AMT:...] inputs. "
+                "NEVER wrap any plain unscaled number (such as a unit count, year, percentage, or unscaled reference number) in [AMT:...]."
             )
         parts.append(proxy_rules)
 

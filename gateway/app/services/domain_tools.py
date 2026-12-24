@@ -453,13 +453,18 @@ def _split_row_cells(line: str) -> list[str]:
         return [c.strip() for c in line.strip().strip("|").split("|")]
     if "\t" in line:
         return [c.strip() for c in line.strip().split("\t")]
-    if line.count(",") >= 2:
+    if line.count(",") >= 2 and not re.search(r"\d,\d{3}", line):
         try:
             return [c.strip() for c in next(csv.reader(io.StringIO(line)))]
         except Exception:
             pass
     if re.search(r"[ ]{2,}", line):
         return [c.strip() for c in re.split(r"[ ]{2,}", line.strip())]
+    stripped = line.strip()
+    if stripped and not stripped.endswith((".", "؟", "!")) and ":" not in stripped:
+        parts = stripped.split()
+        if len(parts) >= 3:
+            return parts
     return []
 
 
@@ -479,28 +484,56 @@ def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
         ):
             continue
 
-        # Parse consecutive data rows
+        # Parse ordered numeric roles for trailing fallback on ragged PDF rows
+        numeric_roles_ordered = [
+            role_map[idx]
+            for idx in sorted(role_map.keys())
+            if role_map[idx] in ("revenue", "cogs", "opex", "payroll", "total_costs", "units")
+        ]
+
+        # Parse consecutive data rows (allowing blank lines and [Page N] breaks inside multi-page tables)
         branches: list[dict[str, Any]] = []
-        for j in range(i + 1, min(len(lines), i + 50)):
+        blanks_seen = 0
+        for j in range(i + 1, min(len(lines), i + 80)):
             rline = lines[j].strip()
             if not rline:
-                if branches:
+                blanks_seen += 1
+                if blanks_seen > 2 and branches:
                     break
                 continue
-            # Skip Markdown separator lines |---|---|
-            if re.match(r"^[\s|:\-]+$", rline):
+            blanks_seen = 0
+            # Skip Markdown separator lines |---|---| and page markers
+            if re.match(r"^[\s|:\-]+$", rline) or re.match(r"^\[Page\s+\d+\]$", rline, re.IGNORECASE):
                 continue
-            if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("[Page "):
+            if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("#"):
                 break
             rcells = _split_row_cells(rline)
             if len(rcells) < 2:
                 if branches:
                     break
                 continue
+            # Stop cleanly if a new table header starts (e.g., Table 2 Payroll right after Table 1 Branches)
+            if branches and not re.search(r"\d", rline):
+                header_hits = sum(1 for c in rcells if _parse_header_role(c) is not None)
+                if header_hits >= 1 or len(rcells) >= 3:
+                    break
             row_dict: dict[str, Any] = {}
-            for col_idx, role in role_map.items():
-                if col_idx < len(rcells):
-                    row_dict[role] = rcells[col_idx]
+            if len(rcells) >= len(cells):
+                for col_idx, role in role_map.items():
+                    if col_idx < len(rcells):
+                        row_dict[role] = rcells[col_idx]
+            else:
+                # Ragged PDF row fallback: align trailing numeric tokens against numeric_roles_ordered
+                row_dict["branch"] = rcells[0]
+                nums = [c for c in rcells[1:] if re.search(r"\d", c)]
+                if len(nums) >= len(numeric_roles_ordered):
+                    tail = nums[-len(numeric_roles_ordered) :]
+                    for role, val in zip(numeric_roles_ordered, tail):
+                        row_dict[role] = val
+                else:
+                    for col_idx, role in role_map.items():
+                        if col_idx < len(rcells):
+                            row_dict[role] = rcells[col_idx]
             label = str(row_dict.get("branch") or "").strip().lower()
             if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع", "الإجمالي الكلي", "الاجمالي الكلي"):
                 continue
