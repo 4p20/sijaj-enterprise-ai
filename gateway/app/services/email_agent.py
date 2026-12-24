@@ -1,24 +1,36 @@
 from __future__ import annotations
 
+import base64
 import email
+import hashlib
 import html
 import imaplib
 import json
 import re
+import secrets
 import smtplib
 import ssl
 import time
+import urllib.parse
 import uuid
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.message import EmailMessage
 from email.utils import make_msgid, parseaddr
 from typing import Any
 
+import httpx
 from fastapi import HTTPException, status
 
+from gateway.app import config
 from gateway.app.db import db_session, utc_now_iso
 from gateway.app.security import decrypt_secret, encrypt_secret
 from gateway.app.services.audit import log_audit_event
+
+MS_GRAPH_BASE = "https://graph.microsoft.com/v1.0"
+MS_GRAPH_SCOPES = "offline_access User.Read Mail.ReadWrite Mail.Send"
+_OAUTH_STATE_TTL_SECONDS = 600
+_OAUTH_STATE_STORE: dict[str, dict[str, Any]] = {}
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "gmail": {
@@ -26,6 +38,14 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "smtp_port": 587,
         "smtp_security": "starttls",
         "imap_host": "imap.gmail.com",
+        "imap_port": 993,
+        "imap_security": "ssl",
+    },
+    "outlook_oauth": {
+        "smtp_host": "",
+        "smtp_port": 587,
+        "smtp_security": "starttls",
+        "imap_host": "",
         "imap_port": 993,
         "imap_security": "ssl",
     },
@@ -56,6 +76,13 @@ _INBOX_INTENT_RE = re.compile(
 
 def detect_inbox_intent(prompt: str) -> bool:
     return bool(_INBOX_INTENT_RE.search(prompt or ""))
+
+
+def _prune_oauth_states() -> None:
+    now = time.time()
+    expired = [k for k, v in _OAUTH_STATE_STORE.items() if now - float(v.get("created_at", 0)) > _OAUTH_STATE_TTL_SECONDS]
+    for k in expired:
+        _OAUTH_STATE_STORE.pop(k, None)
 
 
 def _decode_mime_header(value: str | None) -> str:
@@ -135,32 +162,78 @@ def _normalize_subject(subj: str) -> str:
     return re.sub(r"\s+", " ", s)
 
 
+def _clean_exception_message(exc: Exception) -> str:
+    """Decode bytes args and strip Python byte-literal wrappers like b'...'."""
+    if getattr(exc, "args", None):
+        decoded_parts: list[str] = []
+        for a in exc.args:
+            if isinstance(a, bytes):
+                decoded_parts.append(a.decode("utf-8", errors="replace"))
+            else:
+                decoded_parts.append(str(a))
+        raw = " ".join(p for p in decoded_parts if p).strip()
+    else:
+        raw = str(exc).strip()
+    # Unwrap literal b'...' / b"..."
+    raw = re.sub(r"""b(['"])(.*?)\1""", r"\2", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
 def _friendly_email_error(exc: Exception, proto: str) -> str:
-    msg = str(exc)
+    """Return a clean human-readable error WITHOUT duplicating the protocol prefix (SMTP/IMAP)."""
+    msg = _clean_exception_message(exc)
     low = msg.lower()
-    if "authenticationfailed" in low or "535" in low or "username and password not accepted" in low or "invalid credentials" in low or "bad" in low and "login" in low:
-        return f"{proto} authentication failed (check Email & 16-char App Password). / فشل تسجيل الدخول إلى {proto} (تأكد من الإيميل وكلمة مرور التطبيقات)."
+    if "basic authentication is disabled" in low:
+        return (
+            "Basic authentication is disabled by Microsoft. Use Outlook OAuth 2.0 (Sign in with Microsoft). / "
+            "المصادقة الأساسية معطلة من Microsoft — استخدم تسجيل الدخول عبر Microsoft OAuth 2.0."
+        )
+    if (
+        "authenticationfailed" in low
+        or "535" in low
+        or "username and password not accepted" in low
+        or "invalid credentials" in low
+        or ("bad" in low and "login" in low)
+    ):
+        return (
+            "Authentication failed (check Email & App Password). / "
+            "فشل تسجيل الدخول (تأكد من الإيميل وكلمة مرور التطبيقات)."
+        )
     if "timed out" in low or "timeout" in low:
-        return f"{proto} connection timed out (host/port may be blocked). / انتهت مهلة الاتصال بـ {proto}."
+        return "Connection timed out (host/port may be blocked). / انتهت مهلة الاتصال."
     if "connection refused" in low or "10061" in low:
-        return f"{proto} connection refused by server. / تم رفض الاتصال بخادم {proto}."
-    return f"{proto} error: {msg[:180]}"
+        return "Connection refused by server. / تم رفض الاتصال بالخادم."
+    # Strip any redundant leading "SMTP " / "IMAP " / "SMTP error:" from raw message
+    msg = re.sub(rf"^(?:{re.escape(proto)}|SMTP|IMAP)\s*(?:error)?[:：]?\s*", "", msg, flags=re.IGNORECASE).strip()
+    return msg[:220]
 
 
 def _safe_config_dict(row: Any) -> dict[str, Any]:
+    keys = set(row.keys()) if hasattr(row, "keys") else set(row)
+    preset = row["provider_preset"]
+    has_pw = bool(row["encrypted_password"]) if "encrypted_password" in keys else False
+    has_oauth = bool(row["encrypted_access_token"] or row["encrypted_refresh_token"]) if "encrypted_access_token" in keys else False
+    auth_status = str(row["auth_status"]) if "auth_status" in keys and row["auth_status"] else (
+        "verified" if row["last_verified_at"] else "unverified"
+    )
     return {
         "id": row["id"],
         "user_id": row["user_id"],
         "email_address": row["email_address"],
         "display_name": row["display_name"] or "",
-        "provider_preset": row["provider_preset"],
-        "smtp_host": row["smtp_host"],
-        "smtp_port": int(row["smtp_port"]),
-        "smtp_security": row["smtp_security"],
-        "imap_host": row["imap_host"],
-        "imap_port": int(row["imap_port"]),
-        "imap_security": row["imap_security"],
-        "has_password": bool(row["encrypted_password"]),
+        "provider_preset": preset,
+        "smtp_host": row["smtp_host"] or "",
+        "smtp_port": int(row["smtp_port"] or 587),
+        "smtp_security": row["smtp_security"] or "starttls",
+        "imap_host": row["imap_host"] or "",
+        "imap_port": int(row["imap_port"] or 993),
+        "imap_security": row["imap_security"] or "ssl",
+        "oauth_client_id": str(row["oauth_client_id"] or "") if "oauth_client_id" in keys else "",
+        "oauth_tenant_id": str(row["oauth_tenant_id"] or "common") if "oauth_tenant_id" in keys else "common",
+        "has_password": has_pw,
+        "has_oauth_token": has_oauth,
+        "token_expires_at": row["token_expires_at"] if "token_expires_at" in keys else None,
+        "auth_status": auth_status,
         "is_active": bool(row["is_active"]),
         "last_verified_at": row["last_verified_at"],
         "last_sync_at": row["last_sync_at"],
@@ -206,14 +279,16 @@ def save_user_email_config(user_id: str, payload: dict[str, Any]) -> dict[str, A
     if imap_security not in ("ssl", "starttls"):
         imap_security = "ssl"
 
-    if not smtp_host or not imap_host:
+    if preset != "outlook_oauth" and (not smtp_host or not imap_host):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="SMTP host and IMAP host are required.")
 
     display_name = str(payload.get("display_name") or "").strip()
     raw_password = str(payload.get("password") or "")
     existing = _get_raw_account(user_id)
 
-    if raw_password:
+    if preset == "outlook_oauth":
+        encrypted_pw = existing.get("encrypted_password", "") if existing else ""
+    elif raw_password:
         encrypted_pw = encrypt_secret(raw_password)
     elif existing and existing.get("encrypted_password"):
         encrypted_pw = str(existing["encrypted_password"])
@@ -222,6 +297,7 @@ def save_user_email_config(user_id: str, payload: dict[str, Any]) -> dict[str, A
 
     now = utc_now_iso()
     is_active = 1 if payload.get("is_active", True) else 0
+    # Reset auth_status to unverified whenever credentials/hosts are saved manually
     with db_session() as conn:
         if existing:
             conn.execute(
@@ -230,7 +306,8 @@ def save_user_email_config(user_id: str, payload: dict[str, Any]) -> dict[str, A
                     email_address = ?, display_name = ?, provider_preset = ?,
                     smtp_host = ?, smtp_port = ?, smtp_security = ?,
                     imap_host = ?, imap_port = ?, imap_security = ?,
-                    encrypted_password = ?, is_active = ?, updated_at = ?
+                    encrypted_password = ?, auth_status = 'unverified',
+                    last_verified_at = NULL, is_active = ?, updated_at = ?
                 WHERE user_id = ?
                 """,
                 (
@@ -247,8 +324,8 @@ def save_user_email_config(user_id: str, payload: dict[str, Any]) -> dict[str, A
                     id, user_id, email_address, display_name, provider_preset,
                     smtp_host, smtp_port, smtp_security,
                     imap_host, imap_port, imap_security,
-                    encrypted_password, is_active, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    encrypted_password, auth_status, is_active, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, ?, ?)
                 """,
                 (
                     str(uuid.uuid4()), user_id, email_address, display_name, preset,
@@ -264,6 +341,387 @@ def save_user_email_config(user_id: str, payload: dict[str, Any]) -> dict[str, A
 def delete_user_email_config(user_id: str) -> None:
     with db_session() as conn:
         conn.execute("DELETE FROM user_email_accounts WHERE user_id = ?", (user_id,))
+
+
+def _set_account_auth_status(user_id: str, auth_status: str, verified: bool = False) -> None:
+    now = utc_now_iso()
+    with db_session() as conn:
+        if verified:
+            conn.execute(
+                "UPDATE user_email_accounts SET auth_status = ?, last_verified_at = ?, updated_at = ? WHERE user_id = ?",
+                (auth_status, now, now, user_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE user_email_accounts SET auth_status = ?, updated_at = ? WHERE user_id = ?",
+                (auth_status, now, user_id),
+            )
+
+
+# --- Microsoft OAuth 2.0 (PKCE) & Graph API ---
+
+
+def start_microsoft_oauth(
+    user_id: str,
+    *,
+    client_id: str = "",
+    tenant_id: str = "",
+    redirect_uri: str = "",
+) -> dict[str, str]:
+    """Generate PKCE S256 authorize URL for Microsoft identity platform v2.0."""
+    _prune_oauth_states()
+    cid = (client_id or config.AZURE_CLIENT_ID or "").strip()
+    if not cid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="AZURE_CLIENT_ID is required. Enter your Azure App Registration Client ID or set AZURE_CLIENT_ID env var.",
+        )
+    tid = (tenant_id or config.AZURE_TENANT_ID or "common").strip() or "common"
+    ruri = (redirect_uri or config.AZURE_REDIRECT_URI).strip()
+
+    code_verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    state = secrets.token_urlsafe(24)
+
+    _OAUTH_STATE_STORE[state] = {
+        "user_id": user_id,
+        "code_verifier": code_verifier,
+        "client_id": cid,
+        "tenant_id": tid,
+        "redirect_uri": ruri,
+        "created_at": time.time(),
+    }
+
+    params = {
+        "client_id": cid,
+        "response_type": "code",
+        "redirect_uri": ruri,
+        "response_mode": "query",
+        "scope": MS_GRAPH_SCOPES,
+        "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "prompt": "select_account",
+    }
+    authorize_url = f"https://login.microsoftonline.com/{urllib.parse.quote(tid)}/oauth2/v2.0/authorize?{urllib.parse.urlencode(params)}"
+    return {"authorize_url": authorize_url, "state": state, "redirect_uri": ruri}
+
+
+def complete_microsoft_oauth(code: str, state: str) -> dict[str, Any]:
+    """Exchange PKCE auth code for Microsoft Graph tokens and store them Fernet-encrypted."""
+    _prune_oauth_states()
+    entry = _OAUTH_STATE_STORE.pop(state, None)
+    if not entry:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired OAuth state. Please retry Sign in with Microsoft.",
+        )
+
+    user_id = str(entry["user_id"])
+    cid = str(entry["client_id"])
+    tid = str(entry["tenant_id"])
+    ruri = str(entry["redirect_uri"])
+    verifier = str(entry["code_verifier"])
+
+    token_url = f"https://login.microsoftonline.com/{urllib.parse.quote(tid)}/oauth2/v2.0/token"
+    form_data: dict[str, str] = {
+        "client_id": cid,
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": ruri,
+        "code_verifier": verifier,
+        "scope": MS_GRAPH_SCOPES,
+    }
+    if config.AZURE_CLIENT_SECRET:
+        form_data["client_secret"] = config.AZURE_CLIENT_SECRET
+
+    try:
+        resp = httpx.post(token_url, data=form_data, timeout=20.0)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Microsoft token exchange failed: {_clean_exception_message(exc)}",
+        ) from exc
+
+    if resp.status_code >= 400:
+        err_txt = resp.text[:300]
+        try:
+            err_json = resp.json()
+            err_txt = str(err_json.get("error_description") or err_json.get("error") or err_txt)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Microsoft OAuth token error: {err_txt}",
+        )
+
+    tok = resp.json()
+    access_token = str(tok.get("access_token") or "")
+    refresh_token = str(tok.get("refresh_token") or "")
+    expires_in = int(tok.get("expires_in") or 3600)
+    if not access_token:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Microsoft did not return an access_token.")
+
+    # Resolve mailbox address & display name from Graph /me
+    me_resp = httpx.get(
+        f"{MS_GRAPH_BASE}/me?$select=mail,userPrincipalName,displayName",
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=15.0,
+    )
+    if me_resp.status_code >= 400:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Microsoft Graph /me failed ({me_resp.status_code}): {me_resp.text[:200]}",
+        )
+    me = me_resp.json()
+    email_addr = str(me.get("mail") or me.get("userPrincipalName") or "").strip()
+    display_name = str(me.get("displayName") or "").strip()
+    if not email_addr:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Microsoft profile returned no email address.")
+
+    enc_access = encrypt_secret(access_token)
+    enc_refresh = encrypt_secret(refresh_token) if refresh_token else ""
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).isoformat()
+    now = utc_now_iso()
+
+    existing = _get_raw_account(user_id)
+    with db_session() as conn:
+        if existing:
+            conn.execute(
+                """
+                UPDATE user_email_accounts SET
+                    email_address = ?, display_name = ?, provider_preset = 'outlook_oauth',
+                    smtp_host = '', imap_host = '',
+                    oauth_client_id = ?, oauth_tenant_id = ?,
+                    encrypted_access_token = ?,
+                    encrypted_refresh_token = CASE WHEN ? != '' THEN ? ELSE encrypted_refresh_token END,
+                    token_expires_at = ?, auth_status = 'verified',
+                    last_verified_at = ?, is_active = 1, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (
+                    email_addr, display_name,
+                    cid, tid,
+                    enc_access, enc_refresh, enc_refresh,
+                    expires_at, now, now, user_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO user_email_accounts (
+                    id, user_id, email_address, display_name, provider_preset,
+                    smtp_host, smtp_port, smtp_security,
+                    imap_host, imap_port, imap_security,
+                    encrypted_password, oauth_client_id, oauth_tenant_id,
+                    encrypted_access_token, encrypted_refresh_token, token_expires_at,
+                    auth_status, is_active, last_verified_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'outlook_oauth', '', 587, 'starttls', '', 993, 'ssl', '', ?, ?, ?, ?, ?, 'verified', 1, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()), user_id, email_addr, display_name,
+                    cid, tid, enc_access, enc_refresh, expires_at,
+                    now, now, now,
+                ),
+            )
+        row = conn.execute("SELECT * FROM user_email_accounts WHERE user_id = ?", (user_id,)).fetchone()
+    return _safe_config_dict(row)
+
+
+def _ensure_graph_access_token(account: dict[str, Any]) -> str:
+    """Return a valid Graph API access token, auto-refreshing via refresh_token when near expiry."""
+    enc_access = str(account.get("encrypted_access_token") or "")
+    enc_refresh = str(account.get("encrypted_refresh_token") or "")
+    expires_raw = str(account.get("token_expires_at") or "").strip()
+
+    needs_refresh = not enc_access
+    if expires_raw:
+        try:
+            exp_dt = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if (exp_dt - datetime.now(timezone.utc)).total_seconds() < 120:
+                needs_refresh = True
+        except Exception:
+            needs_refresh = True
+
+    if not needs_refresh:
+        return decrypt_secret(enc_access)
+
+    if not enc_refresh:
+        raise RuntimeError("Microsoft OAuth token expired and no refresh token is saved. Please sign in again.")
+
+    cid = str(account.get("oauth_client_id") or config.AZURE_CLIENT_ID or "").strip()
+    tid = str(account.get("oauth_tenant_id") or config.AZURE_TENANT_ID or "common").strip() or "common"
+    refresh_token = decrypt_secret(enc_refresh)
+
+    token_url = f"https://login.microsoftonline.com/{urllib.parse.quote(tid)}/oauth2/v2.0/token"
+    form_data: dict[str, str] = {
+        "client_id": cid,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "scope": MS_GRAPH_SCOPES,
+    }
+    if config.AZURE_CLIENT_SECRET:
+        form_data["client_secret"] = config.AZURE_CLIENT_SECRET
+
+    resp = httpx.post(token_url, data=form_data, timeout=20.0)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Microsoft token refresh failed ({resp.status_code}). Please reconnect Outlook OAuth.")
+
+    tok = resp.json()
+    new_access = str(tok.get("access_token") or "")
+    new_refresh = str(tok.get("refresh_token") or "")
+    expires_in = int(tok.get("expires_in") or 3600)
+    if not new_access:
+        raise RuntimeError("Microsoft token refresh returned empty access_token.")
+
+    new_enc_access = encrypt_secret(new_access)
+    new_enc_refresh = encrypt_secret(new_refresh) if new_refresh else enc_refresh
+    new_exp = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).isoformat()
+    with db_session() as conn:
+        conn.execute(
+            """
+            UPDATE user_email_accounts SET
+                encrypted_access_token = ?, encrypted_refresh_token = ?,
+                token_expires_at = ?, updated_at = ?
+            WHERE user_id = ?
+            """,
+            (new_enc_access, new_enc_refresh, new_exp, utc_now_iso(), account["user_id"]),
+        )
+    return new_access
+
+
+def _graph_test_connection(account: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        token = _ensure_graph_access_token(account)
+        headers = {"Authorization": f"Bearer {token}"}
+        me_r = httpx.get(f"{MS_GRAPH_BASE}/me?$select=mail,userPrincipalName", headers=headers, timeout=15.0)
+        if me_r.status_code >= 400:
+            raise RuntimeError(f"Graph /me HTTP {me_r.status_code}: {me_r.text[:160]}")
+        mb_r = httpx.get(
+            f"{MS_GRAPH_BASE}/me/mailFolders/inbox?$select=totalItemCount",
+            headers=headers,
+            timeout=15.0,
+        )
+        inbox_count = 0
+        if mb_r.status_code == 200:
+            inbox_count = int(mb_r.json().get("totalItemCount") or 0)
+        ms = int((time.perf_counter() - t0) * 1000)
+        _set_account_auth_status(account["user_id"], "verified", verified=True)
+        return {
+            "smtp_ok": True,
+            "smtp_ms": ms,
+            "smtp_error": "",
+            "imap_ok": True,
+            "imap_ms": ms,
+            "imap_error": "",
+            "inbox_message_count": inbox_count,
+            "transport": "microsoft_graph",
+        }
+    except Exception as exc:
+        ms = int((time.perf_counter() - t0) * 1000)
+        err = _clean_exception_message(exc)[:220]
+        _set_account_auth_status(account["user_id"], "failed", verified=False)
+        return {
+            "smtp_ok": False,
+            "smtp_ms": ms,
+            "smtp_error": err,
+            "imap_ok": False,
+            "imap_ms": ms,
+            "imap_error": err,
+            "inbox_message_count": 0,
+            "transport": "microsoft_graph",
+        }
+
+
+def _graph_send_mail(
+    account: dict[str, Any],
+    *,
+    to_list: list[str],
+    cc_list: list[str],
+    subject: str,
+    body_text: str,
+    rfc_msg_id: str,
+) -> None:
+    token = _ensure_graph_access_token(account)
+    msg_obj: dict[str, Any] = {
+        "subject": subject,
+        "body": {"contentType": "Text", "content": body_text},
+        "toRecipients": [{"emailAddress": {"address": a}} for a in to_list],
+        "internetMessageHeaders": [{"name": "X-Siyaj-Tracking-Id", "value": rfc_msg_id}],
+    }
+    if cc_list:
+        msg_obj["ccRecipients"] = [{"emailAddress": {"address": a}} for a in cc_list]
+
+    resp = httpx.post(
+        f"{MS_GRAPH_BASE}/me/sendMail",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        json={"message": msg_obj, "saveToSentItems": True},
+        timeout=20.0,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Microsoft Graph sendMail HTTP {resp.status_code}: {resp.text[:220]}")
+
+
+def _graph_fetch_inbox(account: dict[str, Any], limit: int = 15, query: str = "") -> list[dict[str, Any]]:
+    token = _ensure_graph_access_token(account)
+    scan_limit = max(limit, 40) if query.strip() else limit
+    params = {
+        "$top": str(scan_limit),
+        "$orderby": "receivedDateTime desc",
+        "$select": "id,internetMessageId,conversationId,subject,from,receivedDateTime,bodyPreview,body",
+    }
+    resp = httpx.get(
+        f"{MS_GRAPH_BASE}/me/mailFolders/inbox/messages",
+        headers={"Authorization": f"Bearer {token}"},
+        params=params,
+        timeout=20.0,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Microsoft Graph messages HTTP {resp.status_code}: {resp.text[:220]}")
+
+    items = resp.json().get("value") or []
+    q_low = query.strip().lower()
+    messages: list[dict[str, Any]] = []
+    for it in items:
+        subj = str(it.get("subject") or "")
+        from_obj = ((it.get("from") or {}).get("emailAddress") or {})
+        from_addr = str(from_obj.get("address") or "").strip().lower()
+        from_name = str(from_obj.get("name") or "").strip()
+        from_raw = f"{from_name} <{from_addr}>" if from_name and from_addr else (from_addr or from_name)
+        body_obj = it.get("body") or {}
+        body_raw = str(body_obj.get("content") or it.get("bodyPreview") or "")
+        if str(body_obj.get("contentType") or "").lower() == "html":
+            body_clean = _strip_html(body_raw)
+        else:
+            body_clean = body_raw.strip()
+
+        if q_low and q_low not in f"{subj} {from_raw} {body_clean}".lower():
+            continue
+
+        messages.append(
+            {
+                "uid": str(it.get("id") or ""),
+                "message_id": str(it.get("internetMessageId") or it.get("id") or ""),
+                "in_reply_to": str(it.get("conversationId") or ""),
+                "references": str(it.get("conversationId") or ""),
+                "from": from_raw,
+                "from_address": from_addr,
+                "subject": subj,
+                "date": str(it.get("receivedDateTime") or ""),
+                "preview": str(it.get("bodyPreview") or body_clean)[:400],
+                "body": body_clean[:4000],
+            }
+        )
+        if len(messages) >= limit:
+            break
+    return messages
+
+
+# --- Classic SMTP / IMAP ---
 
 
 def _is_local_host(host: str) -> bool:
@@ -312,8 +770,13 @@ def _open_imap(cfg: dict[str, Any], password: str, timeout: float = 15.0) -> ima
 
 def test_email_connection(user_id: str, override_payload: dict[str, Any] | None = None) -> dict[str, Any]:
     existing = _get_raw_account(user_id)
+    if not override_payload and existing and existing.get("provider_preset") == "outlook_oauth":
+        return _graph_test_connection(existing)
+
     if override_payload:
         preset = str(override_payload.get("provider_preset") or "gmail").lower()
+        if preset == "outlook_oauth" and existing and existing.get("provider_preset") == "outlook_oauth":
+            return _graph_test_connection(existing)
         defaults = PROVIDER_PRESETS.get(preset, PROVIDER_PRESETS["custom"])
         cfg = {
             "email_address": str(override_payload.get("email_address") or (existing or {}).get("email_address") or ""),
@@ -325,18 +788,17 @@ def test_email_connection(user_id: str, override_payload: dict[str, Any] | None 
             "imap_security": str(override_payload.get("imap_security") or defaults["imap_security"]),
         }
         raw_pw = str(override_payload.get("password") or "")
-        password = raw_pw if raw_pw else (decrypt_secret(existing["encrypted_password"]) if existing else "")
+        password = raw_pw if raw_pw else (decrypt_secret(existing["encrypted_password"]) if existing and existing.get("encrypted_password") else "")
     else:
         if not existing:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No email account configured.")
         cfg = existing
-        password = decrypt_secret(existing["encrypted_password"])
+        password = decrypt_secret(existing["encrypted_password"]) if existing.get("encrypted_password") else ""
 
     if not cfg.get("email_address") or not password:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email address and password are required.")
 
     smtp_ok = False
-    smtp_ms = 0
     smtp_err = ""
     t0 = time.perf_counter()
     try:
@@ -354,7 +816,6 @@ def test_email_connection(user_id: str, override_payload: dict[str, Any] | None 
     smtp_ms = int((time.perf_counter() - t0) * 1000)
 
     imap_ok = False
-    imap_ms = 0
     imap_err = ""
     inbox_count = 0
     t1 = time.perf_counter()
@@ -374,12 +835,12 @@ def test_email_connection(user_id: str, override_payload: dict[str, Any] | None 
         imap_err = _friendly_email_error(exc, "IMAP")
     imap_ms = int((time.perf_counter() - t1) * 1000)
 
-    if smtp_ok and imap_ok and existing and not override_payload:
-        with db_session() as conn:
-            conn.execute(
-                "UPDATE user_email_accounts SET last_verified_at = ? WHERE user_id = ?",
-                (utc_now_iso(), user_id),
-            )
+    # Persist real auth_status whenever testing saved account
+    if existing and (not override_payload or override_payload.get("email_address") == existing.get("email_address")):
+        if smtp_ok and imap_ok:
+            _set_account_auth_status(user_id, "verified", verified=True)
+        else:
+            _set_account_auth_status(user_id, "failed", verified=False)
 
     return {
         "smtp_ok": smtp_ok,
@@ -389,6 +850,7 @@ def test_email_connection(user_id: str, override_payload: dict[str, Any] | None 
         "imap_ms": imap_ms,
         "imap_error": imap_err,
         "inbox_message_count": inbox_count,
+        "transport": "smtp_imap",
     }
 
 
@@ -431,7 +893,7 @@ def create_email_draft(
     message_id: str = "",
     in_reply_to_message_id: str | None = None,
 ) -> dict[str, Any]:
-    """Create a pending_approval email draft. AI can ONLY call this — NEVER direct SMTP send."""
+    """Create a pending_approval email draft. AI can ONLY call this — NEVER direct SMTP/Graph send."""
     draft_id = str(uuid.uuid4())
     now = utc_now_iso()
     clean_to = [str(a).strip() for a in (to_addresses or []) if str(a).strip()]
@@ -463,7 +925,6 @@ def create_email_draft(
 
 
 def parse_and_strip_email_drafts(text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Extract <SIYAJ_EMAIL_DRAFT>{...}</SIYAJ_EMAIL_DRAFT> JSON blocks and strip tags from display text."""
     drafts: list[dict[str, Any]] = []
 
     def _collect(match: re.Match[str]) -> str:
@@ -524,13 +985,6 @@ def approve_and_send_draft(
     draft_id: str,
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """
-    Human-in-the-Loop atomic send:
-      - Strict ownership check (user_id)
-      - Atomic pending_approval -> sending transition (409 Conflict prevents double-sends)
-      - Real UTF-8 MIME email sent via user's own SMTP server
-      - Creates tracked_email_threads record + metadata-only EMAIL_SENT audit log
-    """
     overrides = overrides or {}
     with db_session() as conn:
         row = conn.execute("SELECT * FROM email_drafts WHERE id = ?", (draft_id,)).fetchone()
@@ -582,37 +1036,45 @@ def approve_and_send_draft(
     sender_name = str(account.get("display_name") or "").strip()
     domain = sender_email.split("@")[-1] if "@" in sender_email else "sijaj.local"
     rfc_msg_id = make_msgid(domain=domain)
-
-    mime = EmailMessage()
-    mime["From"] = f"{sender_name} <{sender_email}>" if sender_name else sender_email
-    mime["To"] = ", ".join(to_list)
-    if cc_list:
-        mime["Cc"] = ", ".join(cc_list)
-    mime["Subject"] = subject
-    mime["Message-ID"] = rfc_msg_id
-    if draft.get("in_reply_to_message_id"):
-        mime["In-Reply-To"] = str(draft["in_reply_to_message_id"])
-        mime["References"] = str(draft["in_reply_to_message_id"])
-    mime.set_content(body_text, charset="utf-8")
-
-    password = decrypt_secret(account["encrypted_password"])
     now = utc_now_iso()
+
     try:
-        srv = _open_smtp(account, password, timeout=15.0)
-        try:
-            srv.send_message(mime)
-        finally:
+        if account.get("provider_preset") == "outlook_oauth":
+            _graph_send_mail(
+                account,
+                to_list=to_list,
+                cc_list=cc_list,
+                subject=subject,
+                body_text=body_text,
+                rfc_msg_id=rfc_msg_id,
+            )
+        else:
+            mime = EmailMessage()
+            mime["From"] = f"{sender_name} <{sender_email}>" if sender_name else sender_email
+            mime["To"] = ", ".join(to_list)
+            if cc_list:
+                mime["Cc"] = ", ".join(cc_list)
+            mime["Subject"] = subject
+            mime["Message-ID"] = rfc_msg_id
+            if draft.get("in_reply_to_message_id"):
+                mime["In-Reply-To"] = str(draft["in_reply_to_message_id"])
+                mime["References"] = str(draft["in_reply_to_message_id"])
+            mime.set_content(body_text, charset="utf-8")
+
+            password = decrypt_secret(account["encrypted_password"])
+            srv = _open_smtp(account, password, timeout=15.0)
             try:
-                srv.quit()
-            except Exception:
-                pass
+                srv.send_message(mime)
+            finally:
+                try:
+                    srv.quit()
+                except Exception:
+                    pass
     except Exception as exc:
-        err_msg = _friendly_email_error(exc, "SMTP")
+        err_msg = _friendly_email_error(exc, "Graph" if account.get("provider_preset") == "outlook_oauth" else "SMTP")
         with db_session() as conn:
             conn.execute(
-                "UPDATE email_drafts SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?"
-                if False
-                else "UPDATE email_drafts SET status = 'failed', error_message = ? WHERE id = ? AND user_id = ?",
+                "UPDATE email_drafts SET status = 'failed', error_message = ? WHERE id = ? AND user_id = ?",
                 (err_msg, draft_id, user_id),
             )
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=err_msg) from exc
@@ -658,7 +1120,7 @@ def approve_and_send_draft(
         username=username,
         route_path="LOCAL_LAN",
         status="ok",
-        detail_safe=f"draft_id={draft_id} | recipients={len(to_list)} | domains={','.join(recipient_domains)}",
+        detail_safe=f"draft_id={draft_id} | transport={account.get('provider_preset')} | recipients={len(to_list)} | domains={','.join(recipient_domains)}",
     )
     return _draft_row_to_dict(updated_row)
 
@@ -685,6 +1147,16 @@ def fetch_inbox_messages(user_id: str, limit: int = 15, query: str = "") -> list
     account = _get_raw_account(user_id)
     if not account:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No email account configured.")
+
+    if account.get("provider_preset") == "outlook_oauth":
+        try:
+            return _graph_fetch_inbox(account, limit=limit, query=query)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=_friendly_email_error(exc, "Graph"),
+            ) from exc
+
     password = decrypt_secret(account["encrypted_password"])
     try:
         cli = _open_imap(account, password, timeout=15.0)
@@ -699,7 +1171,6 @@ def fetch_inbox_messages(user_id: str, limit: int = 15, query: str = "") -> list
         if typ != "OK" or not data or not data[0]:
             return []
         ids = data[0].split()
-        # Fetch newest first (up to 40 scanned if filtering)
         scan_limit = max(limit, 40) if q_low else limit
         recent_ids = list(reversed(ids[-scan_limit:]))
         for msg_num in recent_ids:
@@ -794,7 +1265,6 @@ def mark_thread_read(user_id: str, thread_id: str) -> None:
 
 
 def sync_inbox_and_replies(user_id: str) -> dict[str, Any]:
-    """Scan user's IMAP INBOX and match replies against tracked_email_threads via headers or subject+sender."""
     inbox = fetch_inbox_messages(user_id, limit=40)
     now = utc_now_iso()
     matched_threads = 0
@@ -876,7 +1346,6 @@ def sync_inbox_and_replies(user_id: str) -> dict[str, Any]:
 
 
 def search_user_inbox(user_id: str, query: str = "", limit: int = 8) -> str:
-    """Format recent user inbox + tracked replies as XML context for Chat Agent."""
     account = _get_raw_account(user_id)
     if not account or not account.get("is_active"):
         return ""
@@ -905,6 +1374,6 @@ def search_user_inbox(user_id: str, query: str = "", limit: int = 8) -> str:
                     f"Message-ID: {m['message_id']}\n  Snippet: {m['preview'][:300]}"
                 )
     except Exception as exc:
-        lines.append(f"[Inbox unavailable: {str(exc)[:120]}]")
+        lines.append(f"[Inbox unavailable: {_clean_exception_message(exc)[:120]}]")
     lines.append("</USER_INBOX_CONTEXT>")
     return "\n".join(lines)

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import html as html_lib
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from gateway.app import config
 from gateway.app.security import get_current_user
 from gateway.app.services import email_agent
 
@@ -44,9 +47,92 @@ class ApproveDraftPayload(BaseModel):
     body_text: str | None = None
 
 
+class MicrosoftOAuthStartPayload(BaseModel):
+    client_id: str = ""
+    tenant_id: str = ""
+    redirect_uri: str = ""
+
+
 @router.get("/presets")
 def get_presets() -> dict[str, Any]:
     return email_agent.PROVIDER_PRESETS
+
+
+@router.get("/oauth/microsoft/defaults")
+def get_ms_oauth_defaults(_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    return {
+        "default_client_id_configured": bool(config.AZURE_CLIENT_ID),
+        "default_client_id": config.AZURE_CLIENT_ID,
+        "default_tenant_id": config.AZURE_TENANT_ID,
+        "default_redirect_uri": config.AZURE_REDIRECT_URI,
+        "scopes": email_agent.MS_GRAPH_SCOPES,
+    }
+
+
+@router.post("/oauth/microsoft/start")
+def start_ms_oauth(
+    payload: MicrosoftOAuthStartPayload | None = None,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    p = payload or MicrosoftOAuthStartPayload()
+    return email_agent.start_microsoft_oauth(
+        user["id"],
+        client_id=p.client_id,
+        tenant_id=p.tenant_id,
+        redirect_uri=p.redirect_uri,
+    )
+
+
+@router.get("/oauth/microsoft/callback", response_class=HTMLResponse)
+def ms_oauth_callback(
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+    error_description: str = Query(default=""),
+) -> HTMLResponse:
+    if error:
+        safe_err = html_lib.escape(error_description or error)
+        return HTMLResponse(
+            status_code=400,
+            content=(
+                "<!doctype html><html><body style='background:#09090B;color:#FAFAFA;font-family:sans-serif;padding:40px;'>"
+                f"<h2 style='color:#EF4444;'>Microsoft OAuth Failed</h2><p>{safe_err}</p>"
+                "<script>if(window.opener){window.opener.postMessage({type:'SIYAJ_OAUTH_ERR',error:"
+                f"{html_lib.escape(repr(error_description or error))}"
+                "},'*');}</script>"
+                "<a href='/' style='color:#FAFAFA;'>Return to SIYAJ</a></body></html>"
+            ),
+        )
+    if not code or not state:
+        return HTMLResponse(
+            status_code=400,
+            content="<!doctype html><html><body style='background:#09090B;color:#FAFAFA;font-family:sans-serif;padding:40px;'>Missing code or state parameter.</body></html>",
+        )
+    try:
+        cfg = email_agent.complete_microsoft_oauth(code, state)
+        safe_email = html_lib.escape(str(cfg.get("email_address") or ""))
+        return HTMLResponse(
+            content=(
+                "<!doctype html><html><body style='background:#09090B;color:#FAFAFA;font-family:sans-serif;padding:40px;text-align:center;'>"
+                "<h2 style='color:#10B981;'>Connected to Microsoft Graph</h2>"
+                f"<p>{safe_email} verified successfully. You can close this window.</p>"
+                "<script>"
+                "if(window.opener){window.opener.postMessage({type:'SIYAJ_OAUTH_OK',email:"
+                f"'{safe_email}'"
+                "},'*');setTimeout(()=>window.close(),900);}else{setTimeout(()=>location.href='/?email_oauth=ok',1200);}"
+                "</script></body></html>"
+            )
+        )
+    except HTTPException as exc:
+        safe_detail = html_lib.escape(str(exc.detail))
+        return HTMLResponse(
+            status_code=exc.status_code,
+            content=(
+                "<!doctype html><html><body style='background:#09090B;color:#FAFAFA;font-family:sans-serif;padding:40px;'>"
+                f"<h2 style='color:#EF4444;'>OAuth Verification Error</h2><p>{safe_detail}</p>"
+                "<a href='/' style='color:#FAFAFA;'>Return to SIYAJ</a></body></html>"
+            ),
+        )
 
 
 @router.get("/config")

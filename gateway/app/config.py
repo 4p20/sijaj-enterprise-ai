@@ -61,6 +61,15 @@ MAX_UPLOAD_BYTES: int = 25 * 1024 * 1024  # 25 MB
 NODE_OFFLINE_TIMEOUT_SECONDS: int = 12
 PAIRING_CODE_TTL_MINUTES: int = 15
 
+# Optional Microsoft OAuth 2.0 (Outlook / M365 Graph API) defaults
+AZURE_CLIENT_ID: str = os.environ.get("AZURE_CLIENT_ID", "").strip()
+AZURE_TENANT_ID: str = os.environ.get("AZURE_TENANT_ID", "common").strip() or "common"
+AZURE_CLIENT_SECRET: str = os.environ.get("AZURE_CLIENT_SECRET", "").strip()
+AZURE_REDIRECT_URI: str = os.environ.get(
+    "AZURE_REDIRECT_URI",
+    f"http://127.0.0.1:{PORT}/api/v1/user/email/oauth/microsoft/callback",
+).strip()
+
 
 def get_fernet_key() -> bytes:
     env_key = os.environ.get("SIYAJ_MASTER_KEY")

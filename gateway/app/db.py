@@ -813,14 +813,20 @@ CREATE TABLE IF NOT EXISTS user_email_accounts (
     user_id TEXT NOT NULL UNIQUE,
     email_address TEXT NOT NULL,
     display_name TEXT NOT NULL DEFAULT '',
-    provider_preset TEXT NOT NULL DEFAULT 'gmail' CHECK(provider_preset IN ('gmail', 'outlook', 'custom')),
-    smtp_host TEXT NOT NULL,
+    provider_preset TEXT NOT NULL DEFAULT 'gmail' CHECK(provider_preset IN ('gmail', 'outlook', 'outlook_oauth', 'custom')),
+    smtp_host TEXT NOT NULL DEFAULT '',
     smtp_port INTEGER NOT NULL DEFAULT 587,
     smtp_security TEXT NOT NULL DEFAULT 'starttls' CHECK(smtp_security IN ('starttls', 'ssl')),
-    imap_host TEXT NOT NULL,
+    imap_host TEXT NOT NULL DEFAULT '',
     imap_port INTEGER NOT NULL DEFAULT 993,
     imap_security TEXT NOT NULL DEFAULT 'ssl' CHECK(imap_security IN ('ssl', 'starttls')),
-    encrypted_password TEXT NOT NULL,
+    encrypted_password TEXT NOT NULL DEFAULT '',
+    oauth_client_id TEXT NOT NULL DEFAULT '',
+    oauth_tenant_id TEXT NOT NULL DEFAULT 'common',
+    encrypted_access_token TEXT NOT NULL DEFAULT '',
+    encrypted_refresh_token TEXT NOT NULL DEFAULT '',
+    token_expires_at TEXT,
+    auth_status TEXT NOT NULL DEFAULT 'unverified' CHECK(auth_status IN ('unverified', 'verified', 'failed')),
     is_active INTEGER NOT NULL DEFAULT 1,
     last_verified_at TEXT,
     last_sync_at TEXT,
@@ -920,6 +926,79 @@ def init_db(db_path: Path | None = None) -> None:
             for col_name, col_def in model_migrations:
                 if col_name not in model_cols:
                     conn.execute(f"ALTER TABLE models ADD COLUMN {col_name} {col_def}")
+            # Migrate existing user_email_accounts table to allow 'outlook_oauth' and OAuth/auth_status columns
+            email_ddl_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='user_email_accounts'"
+            ).fetchone()
+            email_ddl = str(email_ddl_row["sql"]) if email_ddl_row and email_ddl_row["sql"] else ""
+            if email_ddl and "outlook_oauth" not in email_ddl:
+                conn.execute("PRAGMA foreign_keys=OFF;")
+                try:
+                    conn.execute(
+                        """
+                        CREATE TABLE user_email_accounts_new (
+                            id TEXT PRIMARY KEY,
+                            user_id TEXT NOT NULL UNIQUE,
+                            email_address TEXT NOT NULL,
+                            display_name TEXT NOT NULL DEFAULT '',
+                            provider_preset TEXT NOT NULL DEFAULT 'gmail' CHECK(provider_preset IN ('gmail', 'outlook', 'outlook_oauth', 'custom')),
+                            smtp_host TEXT NOT NULL DEFAULT '',
+                            smtp_port INTEGER NOT NULL DEFAULT 587,
+                            smtp_security TEXT NOT NULL DEFAULT 'starttls' CHECK(smtp_security IN ('starttls', 'ssl')),
+                            imap_host TEXT NOT NULL DEFAULT '',
+                            imap_port INTEGER NOT NULL DEFAULT 993,
+                            imap_security TEXT NOT NULL DEFAULT 'ssl' CHECK(imap_security IN ('ssl', 'starttls')),
+                            encrypted_password TEXT NOT NULL DEFAULT '',
+                            oauth_client_id TEXT NOT NULL DEFAULT '',
+                            oauth_tenant_id TEXT NOT NULL DEFAULT 'common',
+                            encrypted_access_token TEXT NOT NULL DEFAULT '',
+                            encrypted_refresh_token TEXT NOT NULL DEFAULT '',
+                            token_expires_at TEXT,
+                            auth_status TEXT NOT NULL DEFAULT 'unverified' CHECK(auth_status IN ('unverified', 'verified', 'failed')),
+                            is_active INTEGER NOT NULL DEFAULT 1,
+                            last_verified_at TEXT,
+                            last_sync_at TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                        );
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO user_email_accounts_new (
+                            id, user_id, email_address, display_name, provider_preset,
+                            smtp_host, smtp_port, smtp_security,
+                            imap_host, imap_port, imap_security,
+                            encrypted_password, is_active, last_verified_at, last_sync_at,
+                            created_at, updated_at, auth_status
+                        )
+                        SELECT
+                            id, user_id, email_address, display_name, provider_preset,
+                            smtp_host, smtp_port, smtp_security,
+                            imap_host, imap_port, imap_security,
+                            encrypted_password, is_active, last_verified_at, last_sync_at,
+                            created_at, updated_at,
+                            CASE WHEN last_verified_at IS NOT NULL AND last_verified_at != '' THEN 'verified' ELSE 'unverified' END
+                        FROM user_email_accounts;
+                        """
+                    )
+                    conn.execute("DROP TABLE user_email_accounts;")
+                    conn.execute("ALTER TABLE user_email_accounts_new RENAME TO user_email_accounts;")
+                finally:
+                    conn.execute("PRAGMA foreign_keys=ON;")
+            else:
+                ea_cols = {row["name"] for row in conn.execute("PRAGMA table_info(user_email_accounts)").fetchall()}
+                for col_name, col_def in (
+                    ("oauth_client_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("oauth_tenant_id", "TEXT NOT NULL DEFAULT 'common'"),
+                    ("encrypted_access_token", "TEXT NOT NULL DEFAULT ''"),
+                    ("encrypted_refresh_token", "TEXT NOT NULL DEFAULT ''"),
+                    ("token_expires_at", "TEXT"),
+                    ("auth_status", "TEXT NOT NULL DEFAULT 'unverified'"),
+                ):
+                    if col_name not in ea_cols:
+                        conn.execute(f"ALTER TABLE user_email_accounts ADD COLUMN {col_name} {col_def}")
             # Create FTS5 virtual table safely if supported by SQLite build
             try:
                 conn.execute(
