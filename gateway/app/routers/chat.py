@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from typing import Any, AsyncIterator
@@ -52,6 +53,47 @@ from gateway.app.services.scheduler import scheduler, stream_worker_completion
 from gateway.app.services.stream_rehydrator import StreamRehydrator
 
 router = APIRouter(prefix="/api/v1", tags=["chat"])
+
+
+_KB_POLICY_QUERY_RE = re.compile(
+    r"(سياسة|سياسات|اللائحة|النظام|قانون|زاتكا|zatca|incoterms|fob|cif|ddp|exw|تعريف|مصطلح|معجم|playbook|policy|regulation|compliance|قاعدة\s+المعرفة|knowledge\s*base)",
+    re.IGNORECASE,
+)
+
+
+def _should_use_rag(prompt: str, has_attachments: bool) -> bool:
+    """Isolate RAG when a file is attached so generic playbook chunks don't pollute local analysis."""
+    if not has_attachments:
+        return True
+    return bool(_KB_POLICY_QUERY_RE.search(prompt or ""))
+
+
+def _summarize_verified_calcs(results: dict[str, Any]) -> dict[str, Any] | None:
+    if not results:
+        return None
+    summary: dict[str, Any] = {}
+    if results.get("income_statement"):
+        st = results["income_statement"]
+        summary["income_statement"] = {
+            "totals": st["totals"],
+            "top_branch_by_profit": st["top_branch_by_profit"],
+            "top_branch_by_margin": st["top_branch_by_margin"],
+            "branches": st["branches"],
+        }
+    if results.get("vat_invoices"):
+        summary["vat_invoices"] = {
+            "count": len(results["vat_invoices"]["invoices"]),
+            "totals": results["vat_invoices"]["totals"],
+        }
+    if results.get("executive_payroll"):
+        ep = results["executive_payroll"]
+        summary["executive_payroll"] = {
+            "count": ep["count"],
+            "monthly_total": ep["monthly_total"],
+            "annual_bonus_total": ep["annual_bonus_total"],
+            "annual_grand_total": ep["annual_grand_total"],
+        }
+    return summary or None
 
 
 def build_local_system_prompt(domain_mode: str = "general") -> str:
@@ -173,6 +215,7 @@ def list_messages(conv_id: str, user: dict[str, Any] = Depends(get_current_user)
             item["provider_name"] = str(parsed_att.get("provider_name") or "")
             item["scaling_applied"] = bool(parsed_att.get("scaling_applied", False))
             item["verified_tools"] = list(parsed_att.get("verified_tools") or [])
+            item["verified_calculations"] = parsed_att.get("verified_calculations")
             item["rag_sources"] = list(parsed_att.get("rag_sources") or [])
             item["ocr_confidence"] = parsed_att.get("ocr_confidence")
             item["email_drafts"] = drafts_by_msg.get(item["id"], [])
@@ -308,7 +351,13 @@ async def send_chat_message(
     verified_tools, verified_results, verified_xml_local = await asyncio.to_thread(
         detect_and_run_verified_calculations, full_user_input
     )
-    rag_chunks = await asyncio.to_thread(hybrid_search, payload.content, 4)
+    verified_summary = _summarize_verified_calcs(verified_results)
+
+    # Isolate RAG when a document is attached so playbook/policy noise never floods local context
+    if _should_use_rag(payload.content, has_attachments=bool(attachments)):
+        rag_chunks = await asyncio.to_thread(hybrid_search, payload.content, 2)
+    else:
+        rag_chunks = []
     rag_sources = list(dict.fromkeys([c["title"] for c in rag_chunks]))
     rag_xml = format_knowledge_context(rag_chunks)
 
@@ -417,6 +466,7 @@ async def send_chat_message(
                         "attached_files": attached_files_count,
                         "ocr_confidence": min_ocr_conf,
                         "verified_tools": verified_tools,
+                        "verified_calculations": verified_summary,
                         "rag_sources": rag_sources,
                     },
                 )
@@ -643,7 +693,13 @@ async def send_chat_message(
                 if route_path == "LOCAL_LAN":
                     local_input = full_user_input
                     if verified_xml_local:
-                        local_input = f"{local_input}\n\n{verified_xml_local}"
+                        # Inject verified Python Decimal math at BOTH top AND bottom so local models never lose totals
+                        local_input = (
+                            f"{verified_xml_local}\n\n"
+                            f"{local_input}\n\n"
+                            f"COPY EXACT VERIFIED FIGURES BELOW VERBATIM (DO NOT RECOMPUTE):\n"
+                            f"{verified_xml_local}"
+                        )
                     if rag_xml:
                         local_input = f"{local_input}\n\n{rag_xml}"
                     if inbox_xml:
@@ -842,6 +898,7 @@ async def send_chat_message(
                     "provider_name": provider_name,
                     "scaling_applied": scaling_applied,
                     "verified_tools": verified_tools,
+                    "verified_calculations": verified_summary,
                     "rag_sources": rag_sources,
                     "ocr_confidence": min_ocr_conf,
                 }
@@ -910,6 +967,7 @@ async def send_chat_message(
                         "extracted_tokens": extracted_tokens_total,
                         "attached_files": attached_files_count,
                         "verified_tools": verified_tools,
+                        "verified_calculations": verified_summary,
                         "rag_sources": rag_sources,
                         "ocr_confidence": min_ocr_conf,
                         "ttft_ms": ttft_ms,

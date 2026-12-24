@@ -129,6 +129,23 @@ export interface ChatMessage {
   extracted_tokens?: number;
   attached_files?: number;
   verified_tools?: string[];
+  verified_calculations?: {
+    income_statement?: {
+      totals: Record<string, string>;
+      top_branch_by_profit: string;
+      top_branch_by_margin: string;
+    };
+    vat_invoices?: {
+      count: number;
+      totals: Record<string, string>;
+    };
+    executive_payroll?: {
+      count: number;
+      monthly_total: string;
+      annual_bonus_total: string;
+      annual_grand_total: string;
+    };
+  } | null;
   rag_sources?: string[];
   ocr_confidence?: number | null;
   outbound_masked_preview?: string;

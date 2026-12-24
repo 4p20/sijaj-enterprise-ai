@@ -57,6 +57,7 @@ const RedactionReceipt: React.FC<{
   extractedTokens?: number;
   attachedFiles?: number;
   verifiedTools?: string[];
+  verifiedCalculations?: ChatMessage["verified_calculations"];
   ragSources?: string[];
   ocrConfidence?: number | null;
   outboundMaskedPreview?: string;
@@ -72,6 +73,7 @@ const RedactionReceipt: React.FC<{
   extractedTokens,
   attachedFiles,
   verifiedTools,
+  verifiedCalculations,
   ragSources,
   ocrConfidence,
   outboundMaskedPreview,
@@ -140,6 +142,37 @@ const RedactionReceipt: React.FC<{
               Verified Math: {verifiedTools!.join(", ")}
             </span>
           )}
+          {verifiedCalculations && (
+            <div className="rounded border border-[#10B981]/25 bg-[rgba(16,185,129,0.06)] p-2.5 space-y-1.5 font-mono text-[11px] text-txtprimary">
+              <div className="text-[10px] text-[#10B981] font-medium">VERIFIED PYTHON CALCULATIONS (DECIMAL)</div>
+              {verifiedCalculations.income_statement && (
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-x-3 gap-y-1">
+                  <span>Rev: {Number(verifiedCalculations.income_statement.totals.revenue).toLocaleString()}</span>
+                  <span>Cost: {Number(verifiedCalculations.income_statement.totals.total_costs).toLocaleString()}</span>
+                  <span>Net: {Number(verifiedCalculations.income_statement.totals.net_profit).toLocaleString()}</span>
+                  <span>Margin: {verifiedCalculations.income_statement.totals.net_margin_pct}%</span>
+                  <span className="col-span-2 text-txtsecondary">Top Profit: {verifiedCalculations.income_statement.top_branch_by_profit}</span>
+                  <span className="col-span-2 text-txtsecondary">Top Margin: {verifiedCalculations.income_statement.top_branch_by_margin}</span>
+                </div>
+              )}
+              {verifiedCalculations.vat_invoices && (
+                <div className="pt-1 border-t border-[#10B981]/20 flex flex-wrap gap-3 text-txtsecondary">
+                  <span>VAT Invoices ({verifiedCalculations.vat_invoices.count}):</span>
+                  <span>Sub: {Number(verifiedCalculations.vat_invoices.totals.net_amount).toLocaleString()}</span>
+                  <span>VAT 15%: {Number(verifiedCalculations.vat_invoices.totals.vat_amount).toLocaleString()}</span>
+                  <span>Gross: {Number(verifiedCalculations.vat_invoices.totals.gross_total).toLocaleString()}</span>
+                </div>
+              )}
+              {verifiedCalculations.executive_payroll && (
+                <div className="pt-1 border-t border-[#10B981]/20 flex flex-wrap gap-3 text-txtsecondary">
+                  <span>Payroll ({verifiedCalculations.executive_payroll.count}):</span>
+                  <span>Monthly: {Number(verifiedCalculations.executive_payroll.monthly_total).toLocaleString()}</span>
+                  <span>Bonus: {Number(verifiedCalculations.executive_payroll.annual_bonus_total).toLocaleString()}</span>
+                  <span>Annual Total: {Number(verifiedCalculations.executive_payroll.annual_grand_total).toLocaleString()}</span>
+                </div>
+              )}
+            </div>
+          )}
           {hasRag && (
             <span className="px-1.5 py-0.2 rounded border border-[#3B82F6]/30 bg-[rgba(59,130,246,0.10)] text-[#3B82F6] text-[10px]">
               RAG: {ragSources!.length}
@@ -186,6 +219,37 @@ const RedactionReceipt: React.FC<{
               </span>
             </span>
           </div>
+          {verifiedCalculations && (
+            <div className="rounded border border-[#10B981]/25 bg-[rgba(16,185,129,0.06)] p-2.5 space-y-1.5 font-mono text-[11px] text-txtprimary">
+              <div className="text-[10px] text-[#10B981] font-medium">VERIFIED PYTHON CALCULATIONS (DECIMAL)</div>
+              {verifiedCalculations.income_statement && (
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-x-3 gap-y-1">
+                  <span>Rev: {Number(verifiedCalculations.income_statement.totals.revenue).toLocaleString()}</span>
+                  <span>Cost: {Number(verifiedCalculations.income_statement.totals.total_costs).toLocaleString()}</span>
+                  <span>Net: {Number(verifiedCalculations.income_statement.totals.net_profit).toLocaleString()}</span>
+                  <span>Margin: {verifiedCalculations.income_statement.totals.net_margin_pct}%</span>
+                  <span className="col-span-2 text-txtsecondary">Top Profit: {verifiedCalculations.income_statement.top_branch_by_profit}</span>
+                  <span className="col-span-2 text-txtsecondary">Top Margin: {verifiedCalculations.income_statement.top_branch_by_margin}</span>
+                </div>
+              )}
+              {verifiedCalculations.vat_invoices && (
+                <div className="pt-1 border-t border-[#10B981]/20 flex flex-wrap gap-3 text-txtsecondary">
+                  <span>VAT Invoices ({verifiedCalculations.vat_invoices.count}):</span>
+                  <span>Sub: {Number(verifiedCalculations.vat_invoices.totals.net_amount).toLocaleString()}</span>
+                  <span>VAT 15%: {Number(verifiedCalculations.vat_invoices.totals.vat_amount).toLocaleString()}</span>
+                  <span>Gross: {Number(verifiedCalculations.vat_invoices.totals.gross_total).toLocaleString()}</span>
+                </div>
+              )}
+              {verifiedCalculations.executive_payroll && (
+                <div className="pt-1 border-t border-[#10B981]/20 flex flex-wrap gap-3 text-txtsecondary">
+                  <span>Payroll ({verifiedCalculations.executive_payroll.count}):</span>
+                  <span>Monthly: {Number(verifiedCalculations.executive_payroll.monthly_total).toLocaleString()}</span>
+                  <span>Bonus: {Number(verifiedCalculations.executive_payroll.annual_bonus_total).toLocaleString()}</span>
+                  <span>Annual Total: {Number(verifiedCalculations.executive_payroll.annual_grand_total).toLocaleString()}</span>
+                </div>
+              )}
+            </div>
+          )}
           {hasRag && (
             <div className="flex flex-wrap gap-1.5">
               <span className="text-txtmuted">RAG_SOURCES:</span>
@@ -706,6 +770,8 @@ export const EmployeeChat: React.FC = () => {
                       attached_files:
                         meta.attached_files !== undefined ? Number(meta.attached_files || 0) : m.attached_files,
                       verified_tools: (meta.verified_tools as string[]) || m.verified_tools || [],
+                      verified_calculations:
+                        (meta.verified_calculations as ChatMessage["verified_calculations"]) ?? m.verified_calculations,
                       rag_sources: (meta.rag_sources as string[]) || m.rag_sources || [],
                       ocr_confidence:
                         meta.ocr_confidence != null ? Number(meta.ocr_confidence) : m.ocr_confidence,
@@ -800,6 +866,8 @@ export const EmployeeChat: React.FC = () => {
                       extracted_tokens: Number(done.extracted_tokens ?? m.extracted_tokens ?? 0),
                       attached_files: Number(done.attached_files ?? m.attached_files ?? 0),
                       verified_tools: (done.verified_tools as string[]) || m.verified_tools || [],
+                      verified_calculations:
+                        (done.verified_calculations as ChatMessage["verified_calculations"]) ?? m.verified_calculations,
                       rag_sources: (done.rag_sources as string[]) || m.rag_sources || [],
                       ocr_confidence: done.ocr_confidence != null ? Number(done.ocr_confidence) : m.ocr_confidence,
                       prompt_tokens: Number(done.prompt_tokens ?? m.prompt_tokens ?? 0),
@@ -1222,6 +1290,7 @@ export const EmployeeChat: React.FC = () => {
                           extractedTokens={msg.extracted_tokens}
                           attachedFiles={msg.attached_files}
                           verifiedTools={msg.verified_tools}
+                          verifiedCalculations={msg.verified_calculations}
                           ragSources={msg.rag_sources}
                           ocrConfidence={msg.ocr_confidence}
                           outboundMaskedPreview={msg.outbound_masked_preview}

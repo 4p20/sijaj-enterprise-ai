@@ -788,7 +788,7 @@ class LocalRuntimeManager:
         messages: list[dict[str, str]],
         *,
         model_ref: str = "",
-        temperature: float = 0.2,
+        temperature: float = 0.15,
         on_status: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> AsyncIterator[str]:
         # Branch 1: Explicit Ollama model

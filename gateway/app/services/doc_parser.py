@@ -22,10 +22,37 @@ from gateway.app.services.privacy_router import estimate_tokens
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 ALLOWED_EXTENSIONS = {".txt", ".md", ".csv", ".pdf", ".docx", ".xlsx"} | IMAGE_EXTENSIONS
 
-_AR_CHAR = r"\u0621-\u064A"
+_AR_CHAR = r"\u0621-\u064A\u0671-\u06D3"
 _AR_WORD_RE = re.compile(rf"^[{_AR_CHAR}\u064B-\u065F\u0670]+$")
+_HAS_PRES_FORM_RE = re.compile(r"[\uFB50-\uFDFF\uFE70-\uFEFF]")
 _IBAN_PROTECT_RE = re.compile(r"\bSA\d{2}(?:\s?[A-Z0-9]{4}){4}\s?[A-Z0-9]{4}\b|\bSA\d{2}[A-Z0-9]{20}\b", re.IGNORECASE)
 _HAS_ARABIC_RE = re.compile(rf"[{_AR_CHAR}]")
+
+# Reversed Lam-Alef ligatures (for visual-order LTR PDF Arabic strings BEFORE NFKC)
+_REVERSED_LIGATURE_MAP = str.maketrans({
+    "\uFEFB": "ال",  # ﻻ isolated
+    "\uFEFC": "ال",  # ﻼ final
+    "\uFEF7": "أل",  # ﻷ isolated
+    "\uFEF8": "أل",  # ﻸ final
+    "\uFEF9": "إل",  # ﻹ isolated
+    "\uFEFA": "إل",  # ﻺ final
+    "\uFEF5": "آل",  # ﻵ isolated
+    "\uFEF6": "آل",  # ﻶ final
+})
+
+# Extended Arabic/Persian/Urdu glyph normalization AFTER NFKC (fixes U+FBFE -> ی, U+FBAD -> ھ!)
+_EXT_AR_GLYPH_MAP = str.maketrans({
+    "\u06CC": "ي",  # Farsi Yeh ی -> ي
+    "\u06D0": "ي",  # E
+    "\u06D2": "ي",  # Yeh Barree
+    "\u0649": "ى",  # Keep alef maqsura
+    "\u06BE": "ه",  # Heh Doachashmee ھ -> ه
+    "\u06C1": "ه",  # Heh Goal ہ -> ه
+    "\u06D5": "ه",  # Ae ە -> ه
+    "\u06A9": "ك",  # Keheh ک -> ك
+    "\u06C3": "ة",  # Teh Marbuta Goal ۃ -> ة
+    "\u0671": "ا",  # Alef Wasla ٱ -> ا
+})
 
 # Legitimate logical Arabic words ending in 'لا' that must NOT trigger visual-reversal detection
 _LOGICAL_LA_ALLOWLIST = {
@@ -43,27 +70,28 @@ _KNOWN_REVERSED_TOKENS = {
     "ةراس", "دهف", "يرسود", "يرسودلا", "ناملس", "قراط", "رصان", "رمع", "يلع",
     "ةرون", "ةمطاف", "هللادبع", "نمحرلادبع", "زيرعلادبع", "ديبع", "يميتعلا", "يبيتعلا",
     "يماغلا", "يدماغلا", "ينارهزلا", "يطيبرلا", "يرمشلا", "يناحقلا", "يناطحقلا", "يرمعلا",
-    "ىسرملا", "سرملا", "رحبلا", "جيلخلا", "لامشلا", "بونجلا", "ةيقرشلا", "ةيبرغلا",
+    "ملاسلا", "قراط", "ىسرملا", "سرملا", "رحبلا", "جيلخلا", "لامشلا", "بونجلا", "ةيقرشلا", "ةيبرغلا",
     "ةضيب", "ةبيط", "راسملا", "تامدخلل", "تامدخلا", "ةيتسجوللا", "ةيلاملا",
     "ةبيارضلا", "تايلمعلا", "ةعانصلل", "ةراجتلل", "ةراجتلا", "ىطسولا", "ةميقلا",
     "رفسلا", "قرشلا", "برغلا", "بونج", "لامش", "ةكرشل", "يلاملا", "يدوعسلا",
     "ةيبرعلا", "ةكلمملا", "ضايرلا", "مامدلا", "ةدج", "عوبني", "عبني", "ىربكلا",
+    "بئاضرلا", "بتاورلا", "تاداريإلا", "تاداريا", "تادحولا", "نابيلآا", "ةلاه", "ةلاحلا",
 }
 
 _RTL_LABEL_HEADERS = (
-    "branch", "اسم الفرع", "الفرع", "فرع", "الجهة", "اسم الجهة", "الشركة",
-    "entity", "company", "name", "الاسم", "اسم الموظف", "الموظف", "employee",
-    "المشروع", "project", "item", "البند", "الوصف", "description", "القسم", "department",
+    "branch", "اسم الفرع", "الفرع", "فرع", "المشروع", "الجهة", "اسم الجهة", "الشركة",
+    "entity", "company", "name", "الاسم", "الاسم الكامل", "اسم الموظف", "الموظف", "employee",
+    "project", "item", "البند", "الوصف", "description", "القسم", "department",
     "فاتورة", "رقم الفاتورة", "invoice", "المدينة", "region", "city",
 )
 
 _RTL_NUMERIC_TAIL_HEADERS = (
     "units", "qty", "quantity", "عدد الوحدات", "الوحدات", "الكمية", "كمية",
     "الضريبة", "vat", "tax", "الإجمالي", "الاجمالي", "total", "المجموع",
-    "صافي", "net", "margin", "هامش", "المبلغ", "amount", "الراتب", "salary",
+    "صافي", "net", "margin", "هامش", "المبلغ", "amount", "الراتب", "الرواتب",
+    "salary", "المكافأة", "المكافأه", "الحالة", "status",
 )
 
-# Common visual-order artifact where a token was flipped wrongly around 'لل' / 'ى'
 _TOKEN_POSTFIX_MAP = {
     "المرس": "المرسى",
     "شركه": "شركة",
@@ -72,7 +100,23 @@ _TOKEN_POSTFIX_MAP = {
     "عوبني": "ينبوع",
     "ينبوع": "ينبع",
     "دما": "الدمام",
+    "الإيرادات": "الإيرادات",
+    "نابيلآا": "الآيبان",
+    "بالآيبان": "الآيبان",
+    "نمحرلادبع": "عبدالرحمن",
 }
+
+
+def _normalize_arabic_glyphs(text: str, *, for_visual_reverse: bool = False) -> str:
+    """Normalize Presentation Forms & extended Farsi/Urdu glyphs cleanly."""
+    if not text:
+        return ""
+    s = text
+    if for_visual_reverse:
+        s = s.translate(_REVERSED_LIGATURE_MAP)
+    s = unicodedata.normalize("NFKC", s)
+    s = s.translate(_EXT_AR_GLYPH_MAP)
+    return s
 
 
 def _strip_diacritics(s: str) -> str:
@@ -91,26 +135,30 @@ def _is_reversed_arabic_token(tok: str) -> bool:
     # Alef maqsura NEVER starts a logical Arabic word
     if clean.startswith("ى") and len(clean) >= 2:
         return True
-    # Detached reversed 'ال' -> 'لا' at end of word (length > 3 and not logical allowlist)
+    # Detached reversed 'ال' -> 'لا' at end of word
     if clean.endswith("لا") and len(clean) > 3 and clean not in _LOGICAL_LA_ALLOWLIST:
-        # Exclude words like 'مثلا' handled above; also avoid words ending in 'ألا'/'إلا' forms
         return True
-    # Detached reversed 'لل' at end of word (e.g., تامدخلل -> للخدمات, ةراجتلل -> للتجارة)
-    if clean.endswith("لل") and len(clean) >= 4:
+    # Detached reversed 'لل' at end of word (e.g. تامدخلل -> للخدمات, نيربلل -> للبريد)
+    if clean.endswith(("لل", "لإل", "لأل", "لآل")) and len(clean) >= 4:
         return True
-    # Reversed hamza-alef initial letters (أحمد -> دمحأ, إبراهيم -> ميهاربإ, أميرة -> ةريمأ)
+    # Reversed hamza-alef initial letters (أحمد -> دمحأ, إبراهيم -> ميهاربإ, الأحمر -> رمحأل)
     if clean.endswith(("أ", "إ", "آ")) and len(clean) >= 4 and clean not in ("يقرأ", "يبدأ", "ينشأ", "مرفأ", "ملجأ", "خطأ", "نبأ"):
         return True
-    # Reversed feminine plural ending 'ات' -> 'تا' at start (rarely starts logical business nouns like تامدخ, تايلمع, تاسسؤم)
-    if clean.startswith(("تامد", "تاسس", "تايلم", "تاعوم", "تاراس", "تاعيب", "تايراد", "تافير", "تاير")):
+    # Reversed feminine plural ending 'ات' -> 'تا' at start
+    if clean.startswith(("تامد", "تاسس", "تايلم", "تاعوم", "تاراس", "تاعيب", "تايراد", "تافير", "تاير", "تادار", "تادح")):
         return True
     return False
 
 
 def _has_visual_arabic_markers(text: str) -> bool:
-    if not text or not _HAS_ARABIC_RE.search(text):
+    if not text:
         return False
-    norm = unicodedata.normalize("NFKC", text)
+    has_pf = bool(_HAS_PRES_FORM_RE.search(text))
+    if has_pf:
+        return True
+    norm = _normalize_arabic_glyphs(text, for_visual_reverse=False)
+    if not _HAS_ARABIC_RE.search(norm):
+        return False
     for tok in re.findall(rf"[{_AR_CHAR}\u064B-\u065F\u0670]+", norm):
         if _is_reversed_arabic_token(tok):
             return True
@@ -118,8 +166,8 @@ def _has_visual_arabic_markers(text: str) -> bool:
 
 
 def _reverse_arabic_token(tok: str) -> str:
-    # Keep surrounding punctuation attached on the flipped visual side
     rev = tok[::-1]
+    # Handle glued reversed 'عبدالرحمن' -> 'نمحرلادبع' (already works cleanly via [::-1]!)
     return _TOKEN_POSTFIX_MAP.get(rev, rev)
 
 
@@ -128,13 +176,12 @@ def _should_reverse_arabic_span(ar_tokens: list[str]) -> bool:
         return False
     hits = sum(1 for t in ar_tokens if _is_reversed_arabic_token(t))
     if hits >= 1:
-        # Single strong marker (leading ة / ى, fused لل, known reversed stem, or reversed ال)
         for t in ar_tokens:
             clean = _strip_diacritics(t)
             if (
                 clean in _KNOWN_REVERSED_TOKENS
                 or (clean.startswith(("ة", "ى")) and len(clean) >= 2)
-                or (clean.endswith("لل") and len(clean) >= 4)
+                or (clean.endswith(("لل", "لإل", "لأل", "لآل")) and len(clean) >= 4)
             ):
                 return True
         if hits >= 1 and len(ar_tokens) >= 2 and hits / len(ar_tokens) >= 0.34:
@@ -145,16 +192,16 @@ def _should_reverse_arabic_span(ar_tokens: list[str]) -> bool:
 
 
 def fix_visual_arabic(text: str, *, force_visual_rtl: bool = False) -> str:
-    """Restore NFKC Arabic Presentation Forms and logical order for visual-order reversed PDF Arabic.
+    """Restore Presentation Forms (incl. Lam-Alef ligatures & Farsi ی/ھ) and logical RTL Arabic order.
 
-    Safe on already-logical Arabic: only flips contiguous Arabic runs exhibiting deterministic
-    visual-order markers (leading ة/ى, trailing reversed ال/لل/أ/إ, or known reversed business/person stems),
-    or when `force_visual_rtl=True` is propagated from a visual-LTR table/page.
-    Never reverses Latin words, numbers, or 24-character Saudi IBANs.
+    Safe on already-logical Arabic: only flips spans exhibiting Presentation Forms,
+    deterministic visual-order markers, or when `force_visual_rtl=True` is propagated.
+    Never reverses Latin words, numbers, emails, CRs, or 24-character Saudi IBANs.
     """
     if not text:
         return ""
-    norm = unicodedata.normalize("NFKC", text)
+    has_pf = bool(_HAS_PRES_FORM_RE.search(text))
+    norm = _normalize_arabic_glyphs(text, for_visual_reverse=(has_pf or force_visual_rtl))
     if not _HAS_ARABIC_RE.search(norm):
         return norm
 
@@ -174,14 +221,13 @@ def fix_visual_arabic(text: str, *, force_visual_rtl: bool = False) -> str:
         if not _HAS_ARABIC_RE.search(line):
             out_lines.append(line)
             continue
-
-        # Process pipe-delimited cells independently so table columns never mix
+        line_force = force_visual_rtl or has_pf
         if "|" in line:
             parts = line.split("|")
-            fixed_parts = [_fix_visual_arabic_segment(p, force_visual_rtl=force_visual_rtl) for p in parts]
+            fixed_parts = [_fix_visual_arabic_segment(p, force_visual_rtl=line_force) for p in parts]
             out_lines.append("|".join(fixed_parts))
         else:
-            out_lines.append(_fix_visual_arabic_segment(line, force_visual_rtl=force_visual_rtl))
+            out_lines.append(_fix_visual_arabic_segment(line, force_visual_rtl=line_force))
 
     result = "\n".join(out_lines)
     for key, val in iban_placeholders.items():
@@ -193,19 +239,11 @@ def _fix_visual_arabic_segment(segment: str, *, force_visual_rtl: bool = False) 
     if not _HAS_ARABIC_RE.search(segment):
         return segment
 
-    # Tokenize into whitespace, Arabic words, and non-Arabic tokens
     tokens = re.findall(rf"\s+|[{_AR_CHAR}\u064B-\u065F\u0670]+|[^\s{_AR_CHAR}\u064B-\u065F\u0670]+", segment)
-
-    # Identify contiguous Arabic word spans (allowing single spaces between Arabic words)
-    ar_word_indices: list[int] = []
-    for idx, tok in enumerate(tokens):
-        if _AR_WORD_RE.match(tok):
-            ar_word_indices.append(idx)
-
+    ar_word_indices: list[int] = [idx for idx, tok in enumerate(tokens) if _AR_WORD_RE.match(tok)]
     if not ar_word_indices:
         return segment
 
-    # Group adjacent Arabic words separated only by whitespace
     spans: list[list[int]] = []
     cur: list[int] = [ar_word_indices[0]]
     for idx in ar_word_indices[1:]:
@@ -217,13 +255,12 @@ def _fix_visual_arabic_segment(segment: str, *, force_visual_rtl: bool = False) 
             cur = [idx]
     spans.append(cur)
 
-    # Flip spans that contain visual-order reversal markers (or all spans when force_visual_rtl=True)
     new_tokens = list(tokens)
     for span in spans:
         words = [tokens[i] for i in span]
-        # Avoid double-flipping a span that already looks strictly logical (starts with ال + ends with ة/ي)
         already_logical = (
-            len(words) >= 1
+            not force_visual_rtl
+            and len(words) >= 1
             and not any(_is_reversed_arabic_token(w) for w in words)
             and any(_strip_diacritics(w).startswith("ال") and len(_strip_diacritics(w)) > 3 for w in words)
         )
@@ -261,13 +298,11 @@ def _should_reverse_table_columns(rows: list[list[str]]) -> bool:
     first_h = headers[0]
     last_h = headers[-1]
 
-    # Direct header marker: label header is in the rightmost column while numeric/tail header is in col 0
     if _is_rtl_label_header(last_h) and not _is_rtl_label_header(first_h):
         return True
     if _is_rtl_numeric_tail_header(first_h) and _is_rtl_label_header(last_h):
         return True
 
-    # Data heuristic fallback: majority of data rows have pure numeric in col 0 and Arabic/text label in last col
     data_rows = rows[1:]
     if not data_rows:
         return False
@@ -275,9 +310,31 @@ def _should_reverse_table_columns(rows: list[list[str]]) -> bool:
     last_text_count = sum(
         1
         for r in data_rows
-        if len(r) == len(headers) and _HAS_ARABIC_RE.search(r[-1]) and not _cell_looks_numeric(r[-1])
+        if len(r) == len(headers) and (_HAS_ARABIC_RE.search(r[-1]) or re.match(r"^INV-\d+", r[-1], re.IGNORECASE)) and not _cell_looks_numeric(r[-1])
     )
     if first_num_count >= max(1, len(data_rows) // 2) and last_text_count >= max(1, len(data_rows) // 2):
+        return True
+    return False
+
+
+def _is_wrapped_identifier_lines(lines: list[str]) -> bool:
+    """Return True when a multi-line PDF cell wraps a single identifier (IBAN, CR, Branch_Code, email)."""
+    if len(lines) < 2:
+        return False
+    if any(_HAS_ARABIC_RE.search(ln) or _HAS_PRES_FORM_RE.search(ln) for ln in lines):
+        return False
+    # If any line has whitespace inside, it's prose (not a wrapped token)
+    if any(" " in ln for ln in lines):
+        return False
+    joined = "".join(lines)
+    # Full IBAN, 10-15 digit CR/VAT, email, or snake_case branch identifier
+    if re.match(r"^SA\d{2}[A-Z0-9]{18,22}$", joined, re.IGNORECASE):
+        return True
+    if re.match(r"^\d{8,16}$", joined):
+        return True
+    if "@" in joined and "." in joined:
+        return True
+    if "_" in joined and re.match(r"^[A-Za-z0-9_\-]+$", joined):
         return True
     return False
 
@@ -285,17 +342,35 @@ def _should_reverse_table_columns(rows: list[list[str]]) -> bool:
 def _clean_pdf_cell(raw_cell: str | None, *, force_visual_rtl: bool = False) -> str:
     if raw_cell is None:
         return ""
-    s = str(raw_cell).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    s = re.sub(r"[ \t]{2,}", " ", s).strip()
-    s = fix_visual_arabic(s, force_visual_rtl=force_visual_rtl)
-    s = normalize_arabic_digits(s)
-    # Collapse spaces inside broken IBANs if any
-    s = _IBAN_PROTECT_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)).upper(), s)
-    return s.replace("|", "/")
+    raw_lines = [ln.strip() for ln in str(raw_cell).replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
+    if not raw_lines:
+        return ""
+
+    # 1. Rejoin wrapped single identifiers WITHOUT inserting spaces
+    if _is_wrapped_identifier_lines(raw_lines):
+        joined_id = normalize_arabic_digits("".join(raw_lines))
+        return joined_id.replace("|", "/")
+
+    # 2. For multi-line Arabic/mixed cells, fix EACH visual line independently so line 1 precedes line 2
+    fixed_lines: list[str] = []
+    for ln in raw_lines:
+        ln_has_pf = bool(_HAS_PRES_FORM_RE.search(ln))
+        # Apply raw Presentation Form ligature conversion BEFORE NFKC!
+        fixed_ln = fix_visual_arabic(ln, force_visual_rtl=(force_visual_rtl or ln_has_pf))
+        fixed_ln = normalize_arabic_digits(fixed_ln)
+        fixed_ln = re.sub(r"[ \t]{2,}", " ", fixed_ln).strip()
+        if fixed_ln:
+            fixed_lines.append(fixed_ln)
+
+    combined = " ".join(fixed_lines)
+    # Reverse wrapped short ASCII currency/number pairs cleanly? No, preserve logical line order.
+    combined = _IBAN_PROTECT_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)).upper(), combined)
+    # Collapse accidental space inside "101059283 1" or "SA4420000 001234567 890123"
+    combined = re.sub(r"\b(SA\d{2}[A-Z0-9\s]{18,28})\b", lambda m: re.sub(r"\s+", "", m.group(1)).upper() if len(re.sub(r"\s+", "", m.group(1))) == 24 else m.group(1), combined)
+    return combined.replace("|", "/").strip()
 
 
 def _table_to_markdown(raw_table: list[list[str | None]]) -> str:
-    # Detect if this table uses visual-order reversed Arabic (>=2 reversed marker cells)
     reversed_cell_hits = 0
     for row in raw_table:
         if not row:
@@ -316,13 +391,11 @@ def _table_to_markdown(raw_table: list[list[str | None]]) -> str:
     if len(cleaned_rows) < 2:
         return ""
 
-    # Pad ragged rows to consistent width
     width = max(len(r) for r in cleaned_rows)
     if width < 2:
         return ""
     padded = [r + [""] * (width - len(r)) for r in cleaned_rows]
 
-    # Flip RTL visual LTR column order so headers and cells align strictly left-to-right logically
     if _should_reverse_table_columns(padded):
         padded = [list(reversed(r)) for r in padded]
 
@@ -364,11 +437,10 @@ def _prune_expired() -> None:
 
 
 def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> str:
-    """Normalize PDF Unicode/Arabic Presentation Forms, fix visual reversal, and preserve IBANs."""
+    """Normalize PDF Unicode/Arabic Presentation Forms (preserving ligatures), fix visual reversal, and protect IBANs."""
     if not raw_text:
         return ""
-    text = unicodedata.normalize("NFKC", raw_text)
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", raw_text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     cleaned_lines: list[str] = []
@@ -381,7 +453,7 @@ def _clean_extracted_text(raw_text: str, *, preserve_columns: bool = False) -> s
             stripped = re.sub(r"[ \t]{2,}", " | ", stripped)
         else:
             stripped = re.sub(r"[ \t]{2,}", " ", stripped)
-        stripped = fix_visual_arabic(stripped)
+        stripped = fix_visual_arabic(stripped, force_visual_rtl=bool(_HAS_PRES_FORM_RE.search(stripped)))
         stripped = _IBAN_PROTECT_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)).upper(), stripped)
         cleaned_lines.append(stripped)
 
@@ -396,7 +468,6 @@ def _extract_pdf_with_meta(path: Path) -> tuple[str, float | None, str, list[str
     ocr_engine = ""
     ocr_warnings: list[str] = []
 
-    # Track 1: Try pdfplumber FIRST for accurate multi-column & RTL table alignment
     pdfplumber_ok = False
     try:
         import pdfplumber
@@ -424,7 +495,6 @@ def _extract_pdf_with_meta(path: Path) -> tuple[str, float | None, str, list[str
                     except Exception:
                         pass
 
-                # Extract narrative text excluding table regions so numbers aren't duplicated/shifted
                 narrative = ""
                 try:
                     if table_bboxes:
@@ -575,7 +645,6 @@ def extract_text_from_file(path: Path, ext: str) -> str:
 
 
 def format_attached_documents(attachments: list[EphemeralAttachment]) -> str:
-    """Wrap extracted document content in explicit XML tags including OCR confidence if applicable."""
     blocks: list[str] = []
     for att in attachments:
         safe_name = att.filename.replace('"', "'")

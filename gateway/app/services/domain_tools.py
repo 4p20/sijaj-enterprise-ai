@@ -431,7 +431,13 @@ def dispatch_tool(tool_name: str, params: dict[str, Any]) -> dict[str, Any]:
 
 def _parse_header_role(header: str) -> str | None:
     h = header.lower().strip()
-    if any(k in h for k in ("اسم الفرع", "branch", "entity", "region", "city", "فرع", "الفرع", "منطقة", "المدينة", "الجهة", "جهه")):
+    if any(k in h for k in ("الجهة المتعاقدة", "entity", "company", "الشركة", "الجهة", "جهه")):
+        return "entity"
+    if any(k in h for k in ("السجل التجاري", "سجل تجاري", "c.r", "cr")):
+        return "cr"
+    if any(k in h for k in ("الآيبان", "الايبان", "iban")):
+        return "iban"
+    if any(k in h for k in ("اسم الفرع", "الفرع", "فرع", "المشروع", "branch", "region", "city", "منطقة", "المدينة")):
         return "branch"
     if any(k in h for k in ("إجمالي التكاليف", "اجمالي التكاليف", "التكاليف الكلية", "التكاليف الكليه", "total cost", "total costs")):
         return "total_costs"
@@ -451,15 +457,79 @@ def _parse_header_role(header: str) -> str | None:
 def _parse_vat_header_role(header: str) -> str | None:
     h = header.lower().strip()
     if any(k in h for k in ("رقم الفاتورة", "invoice no", "invoice #", "invoice id", "inv-", "فاتورة")):
+        if "قيمة" in h or "قيمه" in h or "مبلغ" in h or "amount" in h or "value" in h:
+            return "subtotal"
         return "invoice_id"
-    if any(k in h for k in ("قبل الضريبة", "قبل الضريبه", "subtotal", "pre-tax", "pre tax", "net amount", "المبلغ قبل")):
+    if any(k in h for k in ("الرقم الضريبي", "الرقم الضريبى", "vat number", "vat id", "tax id", "tax number")):
+        return "vat_id"
+    if any(k in h for k in ("قبل الضريبة", "قبل الضريبه", "subtotal", "pre-tax", "pre tax", "net amount", "المبلغ قبل", "قيمة الفاتورة", "قيمه الفاتوره", "قيمة", "قيمه")):
         return "subtotal"
     if any(k in h for k in ("قيمة الضريبة", "مبلغ الضريبة", "الضريبة", "ضريبة", "vat", "tax")):
         return "vat"
     if any(k in h for k in ("شامل الضريبة", "بعد الضريبة", "الإجمالي", "الاجمالي", "gross total", "total")):
         return "total"
+    if any(k in h for k in ("المورد", "vendor", "supplier")):
+        return "vendor"
+    if any(k in h for k in ("الحالة", "الحاله", "status")):
+        return "status"
     if any(k in h for k in ("المبلغ", "amount")):
         return "subtotal"
+    return None
+
+
+def _extract_executive_payroll(text: str) -> dict[str, Any] | None:
+    """Detect Executive Payroll table (Monthly Salary + Annual Bonus) and sum exact Decimal totals."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        cells = _split_row_cells(line)
+        if len(cells) < 3:
+            continue
+        name_col = monthly_col = bonus_col = None
+        for idx, c in enumerate(cells):
+            cl = c.lower()
+            if any(k in cl for k in ("الاسم", "اسم الموظف", "full name", "employee", "name")):
+                name_col = idx
+            elif any(k in cl for k in ("الراتب الشهري", "monthly salary", "راتب شهري")):
+                monthly_col = idx
+            elif any(k in cl for k in ("المكافأة السنوية", "المكافأه السنويه", "annual bonus", "مكافأة")):
+                bonus_col = idx
+        if monthly_col is None or bonus_col is None:
+            continue
+        rows: list[dict[str, str]] = []
+        tot_monthly = _ZERO
+        tot_bonus = _ZERO
+        for j in range(i + 1, min(len(lines), i + 40)):
+            rline = lines[j].strip()
+            if not rline:
+                if rows:
+                    break
+                continue
+            if re.match(r"^[\s|:\-]+$", rline) or re.match(r"^\[Page\s+\d+\]$", rline, re.IGNORECASE):
+                continue
+            if rline.startswith("[Extracted Table") or rline.startswith("</ATTACHED_DOCUMENT"):
+                break
+            rcells = _split_row_cells(rline)
+            if len(rcells) <= max(monthly_col, bonus_col):
+                if rows:
+                    break
+                continue
+            m_val = _d(rcells[monthly_col])
+            b_val = _d(rcells[bonus_col])
+            if m_val > _ZERO or b_val > _ZERO:
+                emp_name = rcells[name_col].strip() if name_col is not None and name_col < len(rcells) else ""
+                rows.append({"name": emp_name, "monthly": str(_r2(m_val)), "bonus": str(_r2(b_val))})
+                tot_monthly += m_val
+                tot_bonus += b_val
+        if rows:
+            annual_base = tot_monthly * Decimal("12")
+            return {
+                "count": len(rows),
+                "rows": rows,
+                "monthly_total": str(_r2(tot_monthly)),
+                "annual_base_total": str(_r2(annual_base)),
+                "annual_bonus_total": str(_r2(tot_bonus)),
+                "annual_grand_total": str(_r2(annual_base + tot_bonus)),
+            }
     return None
 
 
@@ -565,97 +635,115 @@ def _split_row_cells(line: str) -> list[str]:
 
 def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
     lines = text.splitlines()
-    for i, line in enumerate(lines):
-        cells = _split_row_cells(line)
-        if len(cells) < 3:
-            continue
-        role_map: dict[int, str] = {}
-        for idx, cell in enumerate(cells):
-            role = _parse_header_role(cell)
-            if role and role not in role_map.values():
-                role_map[idx] = role
-        if "revenue" not in role_map.values() or not any(
-            r in role_map.values() for r in ("cogs", "opex", "payroll", "total_costs")
-        ):
-            continue
 
-        # Parse ordered numeric roles for trailing fallback on ragged PDF rows
-        numeric_roles_ordered = [
-            role_map[idx]
-            for idx in sorted(role_map.keys())
-            if role_map[idx] in ("revenue", "cogs", "opex", "payroll", "total_costs", "units")
-        ]
-
-        # Parse consecutive data rows (allowing blank lines, [Page N], and [Extracted Table N] breaks inside multi-page tables)
-        branches: list[dict[str, Any]] = []
-        blanks_seen = 0
-        for j in range(i + 1, min(len(lines), i + 120)):
-            rline = lines[j].strip()
-            if not rline:
-                blanks_seen += 1
-                if blanks_seen > 4 and branches:
-                    break
+    def _scan(structured_only: bool) -> list[dict[str, Any]]:
+        for i, line in enumerate(lines):
+            stripped_hdr = line.strip()
+            if structured_only and not ("|" in stripped_hdr or "\t" in stripped_hdr or stripped_hdr.count(",") >= 2):
                 continue
-            blanks_seen = 0
-            # Skip Markdown separator lines |---|---|, page markers, and table continuation markers
-            if (
-                re.match(r"^[\s|:\-]+$", rline)
-                or re.match(r"^\[Page\s+\d+\]$", rline, re.IGNORECASE)
-                or re.match(r"^\[Extracted Table\s+\d+\]$", rline, re.IGNORECASE)
+            if not structured_only and (
+                stripped_hdr.startswith("(")
+                or re.search(r"\.\d+$", stripped_hdr)
             ):
                 continue
-            if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("#"):
-                break
-            rcells = _split_row_cells(rline)
-            if len(rcells) < 2:
-                if branches:
-                    break
+            cells = _split_row_cells(line)
+            if len(cells) < 3:
                 continue
-            # Handle repeated branch header on page 2 vs a brand-new table header (e.g., VAT 15% / Payroll)
-            if branches:
-                has_large_amount = bool(re.search(r"\d,\d{3}|\b\d{4,}\b", rline))
-                if not has_large_amount:
-                    same_branch_hits = sum(1 for c in rcells if _parse_header_role(c) in ("revenue", "cogs", "opex"))
-                    if same_branch_hits >= 2:
-                        continue
-                    vat_header_hits = sum(1 for c in rcells if _parse_vat_header_role(c) is not None)
-                    if vat_header_hits >= 2:
+            role_map: dict[int, str] = {}
+            for idx, cell in enumerate(cells):
+                role = _parse_header_role(cell)
+                if role and role not in role_map.values():
+                    role_map[idx] = role
+            if "revenue" not in role_map.values() or not any(
+                r in role_map.values() for r in ("cogs", "opex", "payroll", "total_costs")
+            ):
+                continue
+
+            table_is_pipe = "|" in line
+            # Parse ordered numeric roles for trailing fallback on ragged PDF rows
+            numeric_roles_ordered = [
+                role_map[idx]
+                for idx in sorted(role_map.keys())
+                if role_map[idx] in ("revenue", "cogs", "opex", "payroll", "total_costs", "units")
+            ]
+
+            branches: list[dict[str, Any]] = []
+            blanks_seen = 0
+            for j in range(i + 1, min(len(lines), i + 120)):
+                rline = lines[j].strip()
+                if not rline:
+                    blanks_seen += 1
+                    if blanks_seen > 4 and branches:
                         break
-                    if not re.search(r"\d", rline):
-                        header_hits = sum(
-                            1 for c in rcells if _parse_header_role(c) is not None or _parse_vat_header_role(c) is not None
-                        )
-                        if header_hits >= 1 or len(rcells) >= 3:
+                    continue
+                blanks_seen = 0
+                if (
+                    re.match(r"^[\s|:\-]+$", rline)
+                    or re.match(r"^\[Page\s+\d+\]$", rline, re.IGNORECASE)
+                    or re.match(r"^\[Extracted Table\s+\d+\]$", rline, re.IGNORECASE)
+                ):
+                    continue
+                if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("#"):
+                    break
+                # Once inside a pipe-delimited Markdown table, ignore/stop at non-pipe narrative lines!
+                if table_is_pipe and "|" not in rline:
+                    if branches:
+                        break
+                    continue
+                rcells = _split_row_cells(rline)
+                if len(rcells) < 2:
+                    if branches:
+                        break
+                    continue
+                if branches:
+                    has_large_amount = bool(re.search(r"\d,\d{3}|\b\d{4,}\b", rline))
+                    if not has_large_amount:
+                        same_branch_hits = sum(1 for c in rcells if _parse_header_role(c) in ("revenue", "cogs", "opex"))
+                        if same_branch_hits >= 2:
+                            continue
+                        vat_header_hits = sum(1 for c in rcells if _parse_vat_header_role(c) is not None)
+                        if vat_header_hits >= 2:
                             break
-            row_dict: dict[str, Any] = {}
-            if len(rcells) >= len(cells):
-                for col_idx, role in role_map.items():
-                    if col_idx < len(rcells):
-                        row_dict[role] = rcells[col_idx]
-            else:
-                # Ragged PDF row fallback: align trailing numeric tokens against numeric_roles_ordered
-                row_dict["branch"] = rcells[0]
-                nums = [c for c in rcells[1:] if re.search(r"\d", c)]
-                if len(nums) >= len(numeric_roles_ordered):
-                    tail = nums[-len(numeric_roles_ordered) :]
-                    for role, val in zip(numeric_roles_ordered, tail):
-                        row_dict[role] = val
-                else:
+                        if not re.search(r"\d", rline):
+                            header_hits = sum(
+                                1 for c in rcells if _parse_header_role(c) is not None or _parse_vat_header_role(c) is not None
+                            )
+                            if header_hits >= 1 or len(rcells) >= 3:
+                                break
+                row_dict: dict[str, Any] = {}
+                if len(rcells) >= len(cells):
                     for col_idx, role in role_map.items():
                         if col_idx < len(rcells):
                             row_dict[role] = rcells[col_idx]
-            label = str(row_dict.get("branch") or "").strip().lower()
-            if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع", "الإجمالي الكلي", "الاجمالي الكلي"):
-                continue
-            if (
-                _d(row_dict.get("revenue")) > _ZERO
-                or _d(row_dict.get("cogs")) > _ZERO
-                or _d(row_dict.get("total_costs")) > _ZERO
-            ):
-                branches.append(row_dict)
-        if branches:
-            return branches
-    return []
+                else:
+                    row_dict["branch"] = rcells[0]
+                    nums = [c for c in rcells[1:] if re.search(r"\d", c)]
+                    if len(nums) >= len(numeric_roles_ordered):
+                        tail = nums[-len(numeric_roles_ordered) :]
+                        for role, val in zip(numeric_roles_ordered, tail):
+                            row_dict[role] = val
+                    else:
+                        for col_idx, role in role_map.items():
+                            if col_idx < len(rcells):
+                                row_dict[role] = rcells[col_idx]
+                label = str(row_dict.get("branch") or "").strip().lower()
+                if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع", "الإجمالي الكلي", "الاجمالي الكلي"):
+                    continue
+                if (
+                    _d(row_dict.get("revenue")) > _ZERO
+                    or _d(row_dict.get("cogs")) > _ZERO
+                    or _d(row_dict.get("total_costs")) > _ZERO
+                ):
+                    branches.append(row_dict)
+            if branches:
+                return branches
+        return []
+
+    # Pass 1: Prefer structured Markdown pipe / tab / CSV tables so prose headings never hijack parsing
+    found = _scan(structured_only=True)
+    if found:
+        return found
+    return _scan(structured_only=False)
 
 
 def _fmt_money(val_str: str, k_factor: float | None = None) -> str:
@@ -719,12 +807,21 @@ def format_verified_calculations_xml(
             f"VAT_INVOICES_TOTAL | {_fmt_money(vt['net_amount'], k_factor)} | "
             f"{_fmt_money(vt['vat_amount'], k_factor)} | {_fmt_money(vt['gross_total'], k_factor)}"
         )
+    ep = results.get("executive_payroll")
+    if ep:
+        lines.append("EXECUTIVE_PAYROLL:")
+        lines.append(
+            f"EXECUTIVES_COUNT: {ep['count']} | MONTHLY_TOTAL: {_fmt_money(ep['monthly_total'], k_factor)} | "
+            f"ANNUAL_BASE_TOTAL: {_fmt_money(ep['annual_base_total'], k_factor)} | "
+            f"ANNUAL_BONUS_TOTAL: {_fmt_money(ep['annual_bonus_total'], k_factor)} | "
+            f"ANNUAL_GRAND_TOTAL: {_fmt_money(ep['annual_grand_total'], k_factor)}"
+        )
     lines.append("</VERIFIED_CALCULATIONS>")
     return "\n".join(lines)
 
 
 def detect_and_run_verified_calculations(text: str) -> tuple[list[str], dict[str, Any], str]:
-    """Automatically detect tabular financial statements & VAT invoices and compute exact Decimal totals."""
+    """Automatically detect tabular financial statements, VAT invoices, & executive payroll and compute exact Decimal totals."""
     tools_used: list[str] = []
     results: dict[str, Any] = {}
     branches = _extract_branch_tables(text)
@@ -746,6 +843,10 @@ def detect_and_run_verified_calculations(text: str) -> tuple[list[str], dict[str
                 "gross_total": str(_r2(tot_gross)),
             },
         }
+    exec_pay = _extract_executive_payroll(text)
+    if exec_pay:
+        tools_used.append("executive_payroll")
+        results["executive_payroll"] = exec_pay
     if not tools_used:
         return [], {}, ""
     return tools_used, results, format_verified_calculations_xml(results, tools_used=tools_used)

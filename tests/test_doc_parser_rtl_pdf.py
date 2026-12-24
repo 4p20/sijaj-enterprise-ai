@@ -183,3 +183,35 @@ def test_anti_repetition_defaults_in_runtime_and_worker():
         assert "1.12" in src, f"repeat_penalty 1.12 missing in {rel}"
         assert "repeat_last_n" in src and "128" in src, f"repeat_last_n 128 missing in {rel}"
 
+
+def test_pdf_presentation_forms_farsi_glyphs_and_rag_isolation():
+    from gateway.app.routers.chat import _should_use_rag
+
+    # Real raw Presentation Form strings from ReportLab/Word Arabic PDFs (U+FBFE -> ی, U+FBAD -> ھ, Lam-Alef ligatures)
+    assert fix_visual_arabic("تادارﯾﻹا") == "الإيرادات"
+    assert fix_visual_arabic("ﻲﺑرﺣﻟا دﻌﺳ لﺻﯾﻓ") == "فيصل سعد الحربي"
+    assert fix_visual_arabic("دوﻣﺣﻣ دﻣﺣأ") == "أحمد محمود"
+    assert fix_visual_arabic("فﯾرﺷﻟا") == "الشريف"
+    assert fix_visual_arabic("يرﺳودﻟا دﮭﻓ ةرﺎﺳ") == "سارة فهد الدوسري"
+    assert fix_visual_arabic("ﺔﯾوﻧﺳﻟا") == "السنوية"
+
+    # Prose heading before Markdown pipe table must NOT hijack _extract_branch_tables
+    doc_with_heading = """(2026 — جميع الفروع والمشاريع) جدول الإيرادات والتكاليف التشغيلية .1
+| / الفرع المشروع | الإيرادات (SAR) | COGS (SAR) | OpEx (SAR) | الرواتب (SAR) |
+| --- | --- | --- | --- | --- |
+| Jeddah_Ops | 4,000,000 | 2,200,000 | 450,000 | 350,000 |
+| Hail_Center | 800,000 | 400,000 | 90,000 | 60,000 |
+مسير الرواتب .2
+"""
+    tools, res, _ = detect_and_run_verified_calculations(doc_with_heading)
+    assert "income_statement" in tools
+    assert res["income_statement"]["totals"]["revenue"] == "4800000.00"
+    assert res["income_statement"]["totals"]["net_profit"] == "1250000.00"
+    assert res["income_statement"]["top_branch_by_profit"] == "Jeddah_Ops"
+    assert res["income_statement"]["top_branch_by_margin"] == "Hail_Center"
+
+    # RAG isolation when a file is attached
+    assert _should_use_rag("حلل الملف المرفق واحسب الإجماليات", has_attachments=True) is False
+    assert _should_use_rag("ما هي سياسة ZATCA لهذا الملف؟", has_attachments=True) is True
+    assert _should_use_rag("اشرح Incoterms 2020", has_attachments=False) is True
+
