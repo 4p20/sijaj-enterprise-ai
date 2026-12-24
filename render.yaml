@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: sijaj-enterprise-ai
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: SIYAJ_DATA_DIR
+        value: /tmp/sijaj_data
+      - key: SIYAJ_HOST
+        value: 0.0.0.0

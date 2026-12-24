@@ -1,0 +1,301 @@
+from __future__ import annotations
+
+import io
+import os
+import re
+import tempfile
+import zipfile
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+# Configure isolated temporary data dir before importing app modules
+_TMP_DIR = Path(tempfile.mkdtemp(prefix="sijaj_test_"))
+os.environ["SIYAJ_DATA_DIR"] = str(_TMP_DIR)
+os.environ["SIYAJ_DB_PATH"] = str(_TMP_DIR / "test_sijaj.db")
+
+from gateway.app.db import DEFAULT_POLICIES, db_session, init_db, utc_now_iso  # noqa: E402
+from gateway.app.main import app  # noqa: E402
+from gateway.app.security import encrypt_secret, hash_token  # noqa: E402
+from gateway.app.services.linear_scaler import scale_financial_payload  # noqa: E402
+from gateway.app.services.pii_engine import (  # noqa: E402
+    LeakDetectedError,
+    RedactionVault,
+    assert_no_raw_leaks,
+    redact_pii,
+)
+from gateway.app.services.privacy_router import decide_route, prepare_masked_payload  # noqa: E402
+from gateway.app.services.scheduler import ClusterScheduler  # noqa: E402
+from gateway.app.services.stream_rehydrator import StreamRehydrator  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def reset_database():
+    db_file = Path(os.environ["SIYAJ_DB_PATH"])
+    for p in (db_file, Path(str(db_file) + "-wal"), Path(str(db_file) + "-shm")):
+        if p.exists():
+            p.unlink(missing_ok=True)
+    init_db(db_file)
+    yield
+
+
+def test_saudi_pii_patterns_and_deduplication():
+    sample = (
+        "المفوض في شركة النخبة للتقنية (سجل تجاري: 1010456789) يحمل الهوية 1098765432 "
+        "والجوال +966 55 123 4567 والبريد ceo@elite.sa. "
+        "حساب الآيبان SA03 8000 0000 6080 1016 7519 والرقم الضريبي 310123456700003. "
+        "تكرار نفس الهوية 1098765432 وكلمة سرى سرية: راتب الموظف السري في Acme Corp Holdings."
+    )
+    policies = dict(DEFAULT_POLICIES)
+    masked, vault = redact_pii(sample, policies)
+
+    # All raw secrets must be absent from masked output
+    for raw_secret in [
+        "1010456789",
+        "1098765432",
+        "+966 55 123 4567",
+        "ceo@elite.sa",
+        "SA03 8000 0000 6080 1016 7519",
+        "310123456700003",
+        "شركة النخبة للتقنية",
+        "Acme Corp Holdings",
+    ]:
+        assert raw_secret not in masked
+
+    # Deduplication: repeated ID maps to same [ID_1]
+    assert masked.count("[ID_1]") == 2
+    assert "[IBAN_1]" in masked
+    assert "[VAT_1]" in masked
+    assert "[CR_1]" in masked
+    assert "[PHONE_1]" in masked
+    assert "[EMAIL_1]" in masked
+    assert "[ORG_1]" in masked
+    assert "[TERM_1]" in masked
+
+    # Fail-closed leak check must pass cleanly
+    assert_no_raw_leaks(masked, vault)
+    vault.wipe()
+
+
+def test_linear_scaling_roundtrip_precision_and_exclusions():
+    csv_payload = (
+        "Year,Units,Margin%,Revenue_SAR,Cost_SAR\n"
+        "2025,120,18.5%,1250000,750000\n"
+        "2026,150,21.0%,1500000.50,820000.25\n"
+        "Inline contract total: 500,000 ريال سعودي with 15% VAT in 2025."
+    )
+    vault = RedactionVault()
+    scaled_text, count = scale_financial_payload(csv_payload, vault, enabled=True)
+
+    assert vault.scaling_applied is True
+    assert vault.k_factor is not None
+    assert 0.173 <= vault.k_factor <= 0.887
+    for bad in (0.25, 0.50, 0.75):
+        assert abs(vault.k_factor - bad) > 0.02
+    assert count == 5  # 4 CSV financial cells + 1 inline SAR figure
+
+    # Years, quantities, percentages MUST NOT be scaled
+    assert "2025,120,18.5%," in scaled_text
+    assert "2026,150,21.0%," in scaled_text
+    assert "15% VAT in 2025." in scaled_text
+
+    # Raw monetary amounts MUST NOT appear unscaled
+    assert "1250000" not in scaled_text
+    assert "750000" not in scaled_text
+    assert "500,000" not in scaled_text
+
+    # Simulate Cloud computing total Revenue (Q1 + Q2) directly on scaled numbers
+    amt_matches = re.findall(r"\[AMT:([0-9.]+)\]", scaled_text)
+    assert len(amt_matches) == 5
+    scaled_rev1 = float(amt_matches[0])
+    scaled_rev2 = float(amt_matches[2])
+    cloud_computed_sum = scaled_rev1 + scaled_rev2
+    expected_true_sum = 1250000.0 + 1500000.50
+
+    rehydrator = StreamRehydrator(vault)
+    restored = rehydrator.feed(f"Total Revenue: [AMT:{cloud_computed_sum:.6f}] SAR") + rehydrator.flush()
+    num_match = re.search(r"Total Revenue:\s*([0-9,]+\.\d+|[0-9,]+)\s*SAR", restored)
+    assert num_match is not None
+    restored_val = float(num_match.group(1).replace(",", ""))
+    rel_err = abs(restored_val - expected_true_sum) / expected_true_sum
+    assert rel_err < 0.0001  # Way below 0.01% precision threshold
+    vault.wipe()
+
+
+def test_stream_rehydrator_adversarial_1_char_chunks():
+    policies = dict(DEFAULT_POLICIES)
+    text = "تحويل مبلغ 950,000 ريال إلى شركة الرياض القابضة عبر الآيبان SA0380000000608010167519."
+    masked, vault = prepare_masked_payload(text, policies)
+
+    amt_tag = re.search(r"\[AMT:[0-9.]+\]", masked)
+    assert amt_tag is not None
+
+    cloud_reply = (
+        f"تمت مراجعة [ORG_1] على الحساب [IBAN_1] بمبلغ {amt_tag.group(0)} ريال "
+        "ورابط مرجعي [تقرير مالي](https://internal.local) بنجاح."
+    )
+
+    rehydrator = StreamRehydrator(vault)
+    reconstructed = []
+    # Adversarial 1-character SSE chunk stream
+    for ch in cloud_reply:
+        reconstructed.append(rehydrator.feed(ch))
+    reconstructed.append(rehydrator.flush())
+    final_output = "".join(reconstructed)
+
+    # Zero leaked SIYAJ tags
+    assert "[ORG_1]" not in final_output
+    assert "[IBAN_1]" not in final_output
+    assert "[AMT:" not in final_output
+
+    # Exact values restored + normal Markdown brackets preserved
+    assert "شركة الرياض القابضة" in final_output
+    assert "SA0380000000608010167519" in final_output
+    assert "950,000" in final_output
+    assert "[تقرير مالي](https://internal.local)" in final_output
+    vault.wipe()
+
+
+def test_fail_closed_leak_gate_aborts_cloud():
+    policies = dict(DEFAULT_POLICIES)
+    text = "National ID: 1098765432 and IBAN SA0380000000608010167519"
+
+    # Inject adversarial hook simulating an unmasked secret surviving into outbound payload
+    def _inject_leak(masked: str, vault: RedactionVault) -> str:
+        return masked + " LEAKED=1098765432"
+
+    with pytest.raises(LeakDetectedError) as exc_info:
+        prepare_masked_payload(text, policies, post_mask_hook=_inject_leak)
+    assert "ID" in exc_info.value.leaked_categories
+
+    # Also verify route decision respects global airgap -> LOCAL_LAN
+    airgap_pol = dict(DEFAULT_POLICIES, global_airgap=True)
+    dec = decide_route("Hello world", airgap_pol, local_nodes_online=1, cloud_provider_ready=True)
+    assert dec.route_path == "LOCAL_LAN"
+
+
+def test_four_laptop_idle_first_concurrent_scheduler():
+    now = utc_now_iso()
+    tok_hash = hash_token("dummy-token")
+    tok_enc = encrypt_secret("dummy-token")
+
+    laptops = [
+        # 2 busy laptops (idle_seconds = 5, high CPU)
+        ("node-busy-1", "Busy-Laptop-1", "192.168.1.11", 5, 65.0, "busy_user"),
+        ("node-busy-2", "Busy-Laptop-2", "192.168.1.12", 10, 58.0, "busy_user"),
+        # 2 idle laptops (idle_seconds = 300, low CPU)
+        ("node-idle-3", "Idle-Laptop-3", "192.168.1.13", 300, 4.0, "idle_ready"),
+        ("node-idle-4", "Idle-Laptop-4", "192.168.1.14", 320, 5.0, "idle_ready"),
+    ]
+    with db_session() as conn:
+        for nid, name, ip, idle_s, cpu, st in laptops:
+            conn.execute(
+                """
+                INSERT INTO nodes (
+                    id, hostname, display_name, lan_ip, worker_port, token_hash, token_encrypted,
+                    gpu_name, gpu_vendor, backend, vram_total_mb, vram_free_mb,
+                    ram_total_mb, ram_free_mb, cpu_percent, disk_free_gb, idle_seconds,
+                    status, active_jobs, loaded_model, recommended_ngl, recommended_ctx,
+                    tokens_per_sec_avg, ewma_latency_ms, is_drained, auto_unload_minutes,
+                    last_heartbeat_at, created_at
+                ) VALUES (?, ?, ?, ?, 7701, ?, ?, 'RTX 4060', 'nvidia', 'cuda', 8192, 7500,
+                          16384, 12000, ?, 120.0, ?, ?, 0, 'qwen2.5-3b-instruct-q4_k_m.gguf',
+                          99, 8192, 42.0, 120.0, 0, 5, ?, ?)
+                """,
+                (nid, name, name, ip, tok_hash, tok_enc, cpu, idle_s, st, now, now),
+            )
+
+    sched = ClusterScheduler()
+    # Two simultaneous prompts from Busy 1 & Busy 2 MUST land concurrently on Idle 3 & Idle 4
+    first = sched.select_and_reserve_node(requested_model="qwen2.5-3b-instruct-q4_k_m.gguf")
+    second = sched.select_and_reserve_node(requested_model="qwen2.5-3b-instruct-q4_k_m.gguf")
+
+    assert first is not None and second is not None
+    picked_ids = {first["id"], second["id"]}
+    assert picked_ids == {"node-idle-3", "node-idle-4"}
+
+    sched.release_node(first["id"], latency_ms=250, tokens_per_sec=45.0)
+    sched.release_node(second["id"], latency_ms=280, tokens_per_sec=44.0)
+
+
+def test_rbac_enforcement_and_worker_zip_packaging():
+    with TestClient(app) as client:
+        # 1. Health check
+        h = client.get("/api/v1/health")
+        assert h.status_code == 200
+        assert h.json()["status"] == "ok"
+
+        # 2. Initial admin setup
+        setup_resp = client.post(
+            "/api/v1/auth/setup",
+            json={"username": "rootadmin", "display_name": "Root Admin", "password": "StrongPassword123!"},
+        )
+        assert setup_resp.status_code == 201
+        admin_token = setup_resp.json()["access_token"]
+        admin_hdr = {"Authorization": f"Bearer {admin_token}"}
+
+        # 3. Create employee account
+        emp_resp = client.post(
+            "/api/v1/admin/users",
+            headers=admin_hdr,
+            json={
+                "username": "analyst1",
+                "display_name": "Analyst One",
+                "password": "EmpPassword123!",
+                "role": "employee",
+            },
+        )
+        assert emp_resp.status_code == 201
+
+        # 4. Login as employee -> verify strict 403 Forbidden on ALL admin endpoints
+        login_emp = client.post(
+            "/api/v1/auth/login",
+            json={"username": "analyst1", "password": "EmpPassword123!"},
+        )
+        assert login_emp.status_code == 200
+        emp_hdr = {"Authorization": f"Bearer {login_emp.json()['access_token']}"}
+
+        for admin_path in [
+            "/api/v1/admin/overview",
+            "/api/v1/admin/nodes",
+            "/api/v1/admin/policies",
+            "/api/v1/admin/providers",
+            "/api/v1/admin/audit",
+            "/api/v1/admin/users",
+        ]:
+            r = client.get(admin_path, headers=emp_hdr)
+            assert r.status_code == 403, f"Expected 403 for employee on {admin_path}, got {r.status_code}"
+
+        # 5. Verify Fernet provider encryption never returns raw API key
+        prov_resp = client.post(
+            "/api/v1/admin/providers",
+            headers=admin_hdr,
+            json={
+                "name": "Test OpenAI",
+                "provider_type": "openai_compatible",
+                "base_url": "https://api.openai.com/v1",
+                "model_name": "gpt-4o-mini",
+                "api_key": "sk-proj-supersecretkey99887766",
+                "is_default": True,
+            },
+        )
+        assert prov_resp.status_code == 201
+        prov_json = prov_resp.json()
+        assert "sk-proj-supersecretkey99887766" not in str(prov_json)
+        assert prov_json["api_key_hint"].startswith("sk-p")
+
+        # 6. Verify /download/worker.zip packaging integrity & pre-filled Gateway URL
+        zip_resp = client.get("/download/worker.zip?code=654321&gateway_url=http://192.168.1.50:7700")
+        assert zip_resp.status_code == 200
+        assert zip_resp.headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+            names = set(zf.namelist())
+            assert "sijaj-worker/worker/agent.py" in names
+            assert "sijaj-worker/worker/hardware.py" in names
+            assert "sijaj-worker/worker/llama_manager.py" in names
+            assert "sijaj-worker/setup-worker.ps1" in names
+            assert "sijaj-worker/Connect-SIYAJ-Worker.bat" in names
+            ps1_body = zf.read("sijaj-worker/setup-worker.ps1").decode("utf-8")
+            assert "http://192.168.1.50:7700" in ps1_body
+            assert "654321" in ps1_body

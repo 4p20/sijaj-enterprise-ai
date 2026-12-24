@@ -1,0 +1,320 @@
+export interface UserPublic {
+  id: string;
+  username: string;
+  display_name: string;
+  role: "admin" | "employee";
+  is_active: boolean;
+  created_at: string;
+  last_login_at?: string | null;
+}
+
+export interface SetupStatus {
+  needs_setup: boolean;
+  app_name: string;
+  version: string;
+  gateway_url: string;
+  lan_ip: string;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AttachmentMeta {
+  id: string;
+  filename: string;
+  size_bytes: number;
+  tokens: number;
+  is_sensitive?: boolean;
+  pii_counts?: Record<string, number>;
+}
+
+export interface ChatMessage {
+  id: string;
+  conversation_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  attachments?: AttachmentMeta[];
+  route_path?: string;
+  node_id?: string;
+  node_name?: string;
+  model_used?: string;
+  redaction_summary?: Record<string, number>;
+  scaling_applied?: boolean;
+  ttft_ms?: number;
+  tokens_per_sec?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  created_at: string;
+}
+
+export interface RouteDecision {
+  route_path: "LOCAL_LAN" | "DIRECT_CLOUD" | "MASKED_CLOUD_PROXY" | "BLOCKED";
+  reason: string;
+  is_sensitive: boolean;
+  estimated_tokens: number;
+  pii_counts: Record<string, number>;
+  scaling_needed: boolean;
+  local_nodes_online: number;
+  cloud_provider_ready: boolean;
+}
+
+export interface WorkerNode {
+  id: string;
+  hostname: string;
+  display_name: string;
+  lan_ip: string;
+  worker_port: number;
+  gpu_name: string;
+  gpu_vendor: "nvidia" | "amd" | "intel" | "cpu";
+  backend: "cuda" | "vulkan" | "cpu";
+  vram_total_mb: number;
+  vram_free_mb: number;
+  ram_total_mb: number;
+  ram_free_mb: number;
+  cpu_percent: number;
+  disk_free_gb: number;
+  idle_seconds: number;
+  status: "idle_ready" | "busy_user" | "inferring" | "unloaded" | "drained" | "offline";
+  active_jobs: number;
+  loaded_model: string;
+  recommended_ngl: number;
+  recommended_ctx: number;
+  tokens_per_sec_avg: number;
+  ewma_latency_ms: number;
+  is_drained: boolean;
+  auto_unload_minutes: number;
+  last_heartbeat_at: string;
+  score?: number | null;
+}
+
+export interface TelemetrySnapshot {
+  online_nodes: number;
+  idle_nodes: number;
+  total_nodes: number;
+  queue_depth: number;
+  vram_total_mb: number;
+  vram_free_mb: number;
+  ram_total_mb: number;
+  ram_free_mb: number;
+  avg_tps: number;
+  global_airgap: boolean;
+  cloud_ready: boolean;
+  cloud_provider: { name: string; model_name: string; provider_type: string } | null;
+  active_node: {
+    id: string;
+    display_name: string;
+    backend: string;
+    status: string;
+    loaded_model: string;
+    vram_free_mb: number;
+    vram_total_mb: number;
+    ram_free_mb: number;
+    ram_total_mb: number;
+    tokens_per_sec_avg: number;
+  } | null;
+}
+
+export interface CloudProvider {
+  id: string;
+  name: string;
+  provider_type: "openai_compatible" | "anthropic" | "gemini";
+  base_url: string;
+  model_name: string;
+  api_key_hint: string;
+  is_default: boolean;
+  is_enabled: boolean;
+  max_context_tokens: number;
+  last_test_status: string;
+  last_test_latency_ms: number;
+  created_at: string;
+}
+
+export interface ModelCatalogItem {
+  id: string;
+  slug: string;
+  display_name: string;
+  filename: string;
+  quantization: string;
+  params_label: string;
+  is_moe: boolean;
+  size_bytes: number;
+  min_ram_gb: number;
+  min_vram_gb: number;
+  download_url: string;
+  sha256: string;
+  is_cached: boolean;
+  is_default_local: boolean;
+  tier: "eco" | "balanced" | "reasoning";
+  download_progress?: {
+    status: string;
+    downloaded_bytes: number;
+    total_bytes: number;
+    percent: number;
+    error: string;
+  } | null;
+}
+
+export interface Policies {
+  global_airgap: boolean;
+  allow_direct_cloud: boolean;
+  allow_masked_cloud_proxy: boolean;
+  local_token_threshold: number;
+  idle_threshold_seconds: number;
+  auto_unload_minutes: number;
+  ram_reserve_mb: number;
+  pii_rules: Record<string, boolean>;
+  custom_keywords: string[];
+  strict_sa_id_checksum: boolean;
+}
+
+export interface AuditLogRow {
+  id: string;
+  event_id: string;
+  timestamp: string;
+  username: string;
+  action: string;
+  route_path: string;
+  node_id: string;
+  provider_name: string;
+  pii_counts: Record<string, number>;
+  scaling_applied: boolean;
+  payload_tokens: number;
+  latency_ms: number;
+  tokens_per_sec: number;
+  status: string;
+  detail_safe: string;
+}
+
+export interface PairingCodeData {
+  code: string;
+  expires_at: string;
+  label_hint: string;
+  gateway_url: string;
+  download_zip_url: string;
+  setup_script_url: string;
+  powershell_command: string;
+}
+
+const TOKEN_KEY = "sijaj_jwt_token";
+
+export function getStoredToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function setStoredToken(token: string | null): void {
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token);
+  } else {
+    localStorage.removeItem(TOKEN_KEY);
+  }
+}
+
+export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getStoredToken();
+  const headers = new Headers(init.headers);
+  if (!(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(path, { ...init, headers });
+  if (!resp.ok) {
+    let message = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      if (data?.detail) {
+        message = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+      }
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+  if (resp.status === 204) {
+    return {} as T;
+  }
+  return (await resp.json()) as T;
+}
+
+export interface StreamHandlers {
+  onMeta?: (data: Record<string, unknown>) => void;
+  onNode?: (data: Record<string, unknown>) => void;
+  onQueue?: (data: { queue_position: number }) => void;
+  onDelta?: (text: string) => void;
+  onDone?: (data: Record<string, unknown>) => void;
+  onError?: (message: string) => void;
+}
+
+export async function streamChatMessage(
+  body: {
+    conversation_id: string;
+    content: string;
+    force_local: boolean;
+    attachment_ids: string[];
+  },
+  handlers: StreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  const token = getStoredToken();
+  const resp = await fetch("/api/v1/chat/send", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!resp.ok || !resp.body) {
+    throw new Error(`Stream request failed (${resp.status})`);
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  const processBlock = (block: string) => {
+    let eventName = "message";
+    let dataStr = "";
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataStr += line.slice(5).trim();
+      }
+    }
+    if (!dataStr) return;
+    try {
+      const parsed = JSON.parse(dataStr);
+      if (eventName === "meta") handlers.onMeta?.(parsed);
+      else if (eventName === "node") handlers.onNode?.(parsed);
+      else if (eventName === "queue") handlers.onQueue?.(parsed);
+      else if (eventName === "delta") handlers.onDelta?.(parsed.text || "");
+      else if (eventName === "done") handlers.onDone?.(parsed);
+      else if (eventName === "error") handlers.onError?.(parsed.message || "Error");
+    } catch {
+      // ignore malformed frame
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buffer.indexOf("\n\n")) !== -1) {
+      const frame = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 2);
+      if (frame) processBlock(frame);
+    }
+  }
+  if (buffer.trim()) {
+    processBlock(buffer.trim());
+  }
+}

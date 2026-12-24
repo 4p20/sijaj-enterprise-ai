@@ -1,0 +1,104 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #09090b;
+  --bg-surface: #111113;
+  --bg-elevated: #18181b;
+  --bg-input: #0d0d0f;
+  --border-subtle: #27272a;
+  --border-strong: #3f3f46;
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --cta-bg: #fafafa;
+  --cta-text: #09090b;
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+}
+
+html.light {
+  --bg-canvas: #ffffff;
+  --bg-surface: #f4f4f5;
+  --bg-elevated: #e4e4e7;
+  --bg-input: #ffffff;
+  --border-subtle: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+  --cta-bg: #09090b;
+  --cta-text: #ffffff;
+}
+
+html[dir="rtl"] {
+  --font-sans: "IBM Plex Sans Arabic", "Inter", system-ui, sans-serif;
+}
+
+html[dir="rtl"] body {
+  line-height: 1.6;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp obsidian scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+/* Markdown typography inside chat */
+.sijaj-prose p {
+  margin-bottom: 0.65rem;
+}
+.sijaj-prose p:last-child {
+  margin-bottom: 0;
+}
+.sijaj-prose ul,
+.sijaj-prose ol {
+  padding-inline-start: 1.35rem;
+  margin-bottom: 0.65rem;
+}
+.sijaj-prose ul {
+  list-style-type: disc;
+}
+.sijaj-prose ol {
+  list-style-type: decimal;
+}
+.sijaj-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.85rem;
+}
+.sijaj-prose th,
+.sijaj-prose td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.45rem 0.65rem;
+  text-align: start;
+}
+.sijaj-prose th {
+  background: var(--bg-elevated);
+  font-weight: 500;
+}

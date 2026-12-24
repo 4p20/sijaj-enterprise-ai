@@ -1,0 +1,229 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { CheckCircle2, Cloud, Plus, Trash2, Zap } from "lucide-react";
+import { apiRequest, CloudProvider } from "../../lib/api";
+import { useApp } from "../../store/appStore";
+
+export const AdminProviders: React.FC = () => {
+  const { t, notify } = useApp();
+  const [providers, setProviders] = useState<CloudProvider[]>([]);
+  const [showForm, setShowForm] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+
+  const [name, setName] = useState("");
+  const [providerType, setProviderType] = useState<"openai_compatible" | "anthropic" | "gemini">("openai_compatible");
+  const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
+  const [modelName, setModelName] = useState("gpt-4o-mini");
+  const [apiKey, setApiKey] = useState("");
+  const [isDefault, setIsDefault] = useState(true);
+
+  const loadProviders = useCallback(async () => {
+    try {
+      const list = await apiRequest<CloudProvider[]>("/api/v1/admin/providers");
+      setProviders(list);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to load providers", "error");
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void loadProviders();
+  }, [loadProviders]);
+
+  const handleTypeChange = (pt: "openai_compatible" | "anthropic" | "gemini") => {
+    setProviderType(pt);
+    if (pt === "openai_compatible") {
+      setBaseUrl("https://api.openai.com/v1");
+      setModelName("gpt-4o-mini");
+    } else if (pt === "anthropic") {
+      setBaseUrl("https://api.anthropic.com");
+      setModelName("claude-3-5-sonnet-20241022");
+    } else {
+      setBaseUrl("https://generativelanguage.googleapis.com/v1beta");
+      setModelName("gemini-2.5-flash");
+    }
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiRequest("/api/v1/admin/providers", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          provider_type: providerType,
+          base_url: baseUrl,
+          model_name: modelName,
+          api_key: apiKey,
+          is_default: isDefault,
+          is_enabled: true,
+        }),
+      });
+      setShowForm(false);
+      setName("");
+      setApiKey("");
+      notify("Cloud provider encrypted and saved", "success");
+      await loadProviders();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to save provider", "error");
+    }
+  };
+
+  const handleTest = async (id: string) => {
+    setTestingId(id);
+    try {
+      const res = await apiRequest<{ ok: boolean; latency_ms: number; detail: string }>(
+        `/api/v1/admin/providers/${id}/test`,
+        { method: "POST" }
+      );
+      notify(res.ok ? `Connected (${res.latency_ms}ms)` : `Test failed: ${res.detail}`, res.ok ? "success" : "error");
+      await loadProviders();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Test error", "error");
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    try {
+      await apiRequest(`/api/v1/admin/providers/${id}`, { method: "DELETE" });
+      await loadProviders();
+      notify("Provider deleted", "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Delete failed", "error");
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <div>
+          <h1 className="text-lg font-semibold tracking-[-0.02em] text-txtprimary">{t("providersTitle")}</h1>
+          <p className="text-xs text-txtsecondary">{t("providersDesc")}</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowForm((v) => !v)}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md bg-ctabg text-ctatext"
+        >
+          <Plus size={14} strokeWidth={1.5} />
+          <span>{t("addProvider")}</span>
+        </button>
+      </div>
+
+      {showForm && (
+        <form onSubmit={handleCreate} className="bg-surface border border-subtle rounded-lg p-4 space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <input
+              required
+              placeholder="Provider Label (e.g. OpenAI Prod)"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="px-3 py-2 text-xs rounded-md bg-inputbg border border-subtle"
+            />
+            <select
+              value={providerType}
+              onChange={(e) => handleTypeChange(e.target.value as "openai_compatible" | "anthropic" | "gemini")}
+              className="px-3 py-2 text-xs rounded-md bg-inputbg border border-subtle"
+            >
+              <option value="openai_compatible">OpenAI-Compatible (OpenAI / Groq / DeepSeek / OpenRouter)</option>
+              <option value="anthropic">Anthropic Claude</option>
+              <option value="gemini">Google Gemini</option>
+            </select>
+            <input
+              required
+              placeholder="Base URL"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              className="px-3 py-2 text-xs font-mono rounded-md bg-inputbg border border-subtle"
+            />
+            <input
+              required
+              placeholder="Model Name"
+              value={modelName}
+              onChange={(e) => setModelName(e.target.value)}
+              className="px-3 py-2 text-xs font-mono rounded-md bg-inputbg border border-subtle"
+            />
+            <input
+              required
+              type="password"
+              placeholder="API Key (Encrypted with Fernet on save)"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              className="md:col-span-2 px-3 py-2 text-xs font-mono rounded-md bg-inputbg border border-subtle"
+            />
+          </div>
+          <div className="flex items-center justify-between pt-2">
+            <label className="inline-flex items-center gap-2 text-xs text-txtsecondary">
+              <input type="checkbox" checked={isDefault} onChange={(e) => setIsDefault(e.target.checked)} />
+              <span>Set as default Cloud provider</span>
+            </label>
+            <button type="submit" className="px-4 py-2 text-xs font-medium rounded-md bg-ctabg text-ctatext">
+              Encrypt & Save
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="space-y-2.5">
+        {providers.length === 0 ? (
+          <div className="bg-surface border border-dashed border-subtle rounded-lg py-10 text-center text-xs text-txtsecondary">
+            No cloud providers configured. SIYAJ will run 100% locally until a provider is added.
+          </div>
+        ) : (
+          providers.map((p) => (
+            <div key={p.id} className="bg-surface border border-subtle rounded-lg p-4 flex items-center justify-between gap-4 flex-wrap">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Cloud size={14} strokeWidth={1.5} className="text-[#3B82F6]" />
+                  <span className="text-sm font-medium text-txtprimary">{p.name}</span>
+                  <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded border border-subtle bg-elevated text-txtsecondary">
+                    {p.provider_type}
+                  </span>
+                  {p.is_default && (
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-[#10B981]/30 bg-[rgba(16,185,129,0.10)] text-[#10B981]">
+                      DEFAULT
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] font-mono text-txtmuted">
+                  {p.model_name} · Key: {p.api_key_hint} · {p.base_url}
+                </div>
+                {p.last_test_status !== "untested" && (
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums">
+                    <CheckCircle2
+                      size={12}
+                      className={p.last_test_status === "ok" ? "text-[#10B981]" : "text-[#EF4444]"}
+                    />
+                    <span className={p.last_test_status === "ok" ? "text-[#10B981]" : "text-[#EF4444]"}>
+                      {p.last_test_status.toUpperCase()} ({p.last_test_latency_ms}ms)
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={testingId === p.id}
+                  onClick={() => void handleTest(p.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md border border-subtle bg-elevated text-txtprimary hover:border-strong disabled:opacity-50"
+                >
+                  <Zap size={13} strokeWidth={1.5} />
+                  <span>{testingId === p.id ? "Testing..." : t("testConnection")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDelete(p.id)}
+                  className="p-1.5 rounded border border-subtle text-txtmuted hover:text-[#EF4444]"
+                >
+                  <Trash2 size={13} strokeWidth={1.5} />
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+};

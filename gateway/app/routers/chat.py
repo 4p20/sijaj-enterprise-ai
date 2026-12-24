@@ -1,0 +1,533 @@
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from typing import Any, AsyncIterator
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import StreamingResponse
+
+from gateway.app.db import db_session, load_all_policies, utc_now_iso
+from gateway.app.models_schema import (
+    ChatSendRequest,
+    ConversationCreateRequest,
+    PreviewRouteRequest,
+    RouteDecision,
+)
+from gateway.app.security import decrypt_secret, get_current_user
+from gateway.app.services.audit import log_audit_event
+from gateway.app.services.cloud_client import stream_cloud_completion
+from gateway.app.services.doc_parser import get_user_attachments, parse_and_stage_upload
+from gateway.app.services.linear_scaler import build_masked_cloud_system_prompt
+from gateway.app.services.pii_engine import LeakDetectedError, RedactionVault
+from gateway.app.services.privacy_router import (
+    decide_route,
+    estimate_tokens,
+    inspect_sensitivity,
+    prepare_masked_payload,
+)
+from gateway.app.services.scheduler import scheduler, stream_worker_completion
+from gateway.app.services.stream_rehydrator import StreamRehydrator
+
+router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
+
+
+def _sse_event(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _get_default_cloud_provider(provider_id: str | None = None) -> dict[str, Any] | None:
+    with db_session() as conn:
+        if provider_id:
+            row = conn.execute(
+                "SELECT * FROM providers WHERE id = ? AND is_enabled = 1", (provider_id,)
+            ).fetchone()
+            if row:
+                return dict(row)
+        row = conn.execute(
+            "SELECT * FROM providers WHERE is_enabled = 1 ORDER BY is_default DESC, created_at ASC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _get_default_local_model(model_slug: str | None = None) -> str:
+    with db_session() as conn:
+        if model_slug:
+            row = conn.execute("SELECT filename FROM models WHERE slug = ?", (model_slug,)).fetchone()
+            if row:
+                return row["filename"]
+        row = conn.execute(
+            "SELECT filename FROM models ORDER BY is_default_local DESC, is_cached DESC LIMIT 1"
+        ).fetchone()
+    return row["filename"] if row else ""
+
+
+@router.get("/conversations")
+def list_conversations(user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT id, title, created_at, updated_at FROM conversations WHERE user_id = ? ORDER BY updated_at DESC",
+            (user["id"],),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@router.post("/conversations", status_code=status.HTTP_201_CREATED)
+def create_conversation(
+    payload: ConversationCreateRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    cid = str(uuid.uuid4())
+    now = utc_now_iso()
+    title = payload.title.strip() or "New Conversation"
+    with db_session() as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (cid, user["id"], title, now, now),
+        )
+    return {"id": cid, "title": title, "created_at": now, "updated_at": now}
+
+
+@router.delete("/conversations/{conv_id}")
+def delete_conversation(conv_id: str, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, str]:
+    with db_session() as conn:
+        cur = conn.execute("DELETE FROM conversations WHERE id = ? AND user_id = ?", (conv_id, user["id"]))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
+    return {"status": "deleted"}
+
+
+@router.get("/conversations/{conv_id}/messages")
+def list_messages(conv_id: str, user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
+    with db_session() as conn:
+        conv = conn.execute(
+            "SELECT id FROM conversations WHERE id = ? AND user_id = ?", (conv_id, user["id"])
+        ).fetchone()
+        if not conv:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC", (conv_id,)
+        ).fetchall()
+
+    out = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["attachments"] = json.loads(item.get("attachments_json") or "[]")
+        except json.JSONDecodeError:
+            item["attachments"] = []
+        try:
+            item["redaction_summary"] = json.loads(item.get("redaction_summary_json") or "{}")
+        except json.JSONDecodeError:
+            item["redaction_summary"] = {}
+        out.append(item)
+    return out
+
+
+@router.post("/upload")
+async def upload_document(
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    att = await parse_and_stage_upload(file, user["id"])
+    with db_session() as conn:
+        policies = load_all_policies(conn)
+    is_sensitive, pii_counts, scaling_needed = inspect_sensitivity(att.extracted_text, policies)
+    return {
+        "attachment_id": att.id,
+        "filename": att.filename,
+        "size_bytes": att.size_bytes,
+        "estimated_tokens": att.estimated_tokens,
+        "is_sensitive": is_sensitive,
+        "pii_counts": pii_counts,
+        "scaling_needed": scaling_needed,
+    }
+
+
+@router.post("/preview-route", response_model=RouteDecision)
+def preview_route(
+    payload: PreviewRouteRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> RouteDecision:
+    attachments = get_user_attachments(payload.attachment_ids, user["id"], consume=False)
+    combined = payload.content
+    for att in attachments:
+        combined += f"\n\n[Document: {att.filename}]\n{att.extracted_text}"
+
+    with db_session() as conn:
+        policies = load_all_policies(conn)
+    provider = _get_default_cloud_provider()
+    online_nodes = scheduler.count_online_nodes()
+
+    return decide_route(
+        combined,
+        policies,
+        force_local=payload.force_local,
+        local_nodes_online=online_nodes,
+        cloud_provider_ready=(provider is not None),
+    )
+
+
+@router.post("/send")
+async def send_chat_message(
+    payload: ChatSendRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> StreamingResponse:
+    with db_session() as conn:
+        conv = conn.execute(
+            "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+            (payload.conversation_id, user["id"]),
+        ).fetchone()
+        if not conv:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
+        policies = load_all_policies(conn)
+        prior_rows = conn.execute(
+            "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 24",
+            (payload.conversation_id,),
+        ).fetchall()
+
+    attachments = get_user_attachments(payload.attachment_ids, user["id"], consume=True)
+    att_meta = [
+        {"id": a.id, "filename": a.filename, "size_bytes": a.size_bytes, "tokens": a.estimated_tokens}
+        for a in attachments
+    ]
+
+    full_user_input = payload.content
+    if attachments:
+        doc_blocks = [f"--- Attached File: {a.filename} ---\n{a.extracted_text}" for a in attachments]
+        full_user_input = f"{payload.content}\n\n" + "\n\n".join(doc_blocks)
+
+    provider = _get_default_cloud_provider(payload.provider_id)
+    online_nodes = scheduler.count_online_nodes()
+    decision = decide_route(
+        full_user_input,
+        policies,
+        force_local=payload.force_local,
+        local_nodes_online=online_nodes,
+        cloud_provider_ready=(provider is not None),
+    )
+
+    now = utc_now_iso()
+    user_msg_id = str(uuid.uuid4())
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO messages (
+                id, conversation_id, role, content, attachments_json, route_path,
+                prompt_tokens, created_at
+            ) VALUES (?, ?, 'user', ?, ?, ?, ?, ?)
+            """,
+            (
+                user_msg_id,
+                payload.conversation_id,
+                payload.content,
+                json.dumps(att_meta, ensure_ascii=False),
+                decision.route_path,
+                decision.estimated_tokens,
+                now,
+            ),
+        )
+        # Auto-title new conversations from first user message
+        if len(prior_rows) == 0:
+            short_title = payload.content.strip().replace("\n", " ")[:64]
+            conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (short_title or "Conversation", now, payload.conversation_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (now, payload.conversation_id),
+            )
+
+    history = [{"role": r["role"], "content": r["content"]} for r in prior_rows]
+    requested_model = _get_default_local_model(payload.model_slug)
+
+    async def event_stream() -> AsyncIterator[str]:
+        route_path = decision.route_path
+        start_time = time.perf_counter()
+        first_token_time: float | None = None
+        output_chunks: list[str] = []
+        used_node_id = ""
+        used_node_name = ""
+        used_model = ""
+        provider_name = ""
+        redaction_counts: dict[str, int] = dict(decision.pii_counts)
+        scaling_applied = False
+        vault = RedactionVault()
+        status_str = "ok"
+        detail_safe = decision.reason
+
+        try:
+            yield _sse_event(
+                "meta",
+                {
+                    "user_message_id": user_msg_id,
+                    "route_path": route_path,
+                    "reason": decision.reason,
+                    "is_sensitive": decision.is_sensitive,
+                    "pii_counts": decision.pii_counts,
+                    "scaling_needed": decision.scaling_needed,
+                    "estimated_tokens": decision.estimated_tokens,
+                },
+            )
+
+            if route_path == "BLOCKED":
+                status_str = "blocked"
+                msg = (
+                    "Request blocked by SIYAJ fail-closed privacy policy: no local LAN workers are online "
+                    "and Cloud Proxy is unavailable or disabled."
+                )
+                output_chunks.append(msg)
+                yield _sse_event("delta", {"text": msg})
+            elif route_path == "MASKED_CLOUD_PROXY" and provider is not None:
+                # Mask entire conversation context + current prompt in one shared request vault
+                try:
+                    masked_messages: list[dict[str, str]] = []
+                    for hm in history[-10:]:
+                        masked_hist, vault = prepare_masked_payload(hm["content"], policies, vault=vault)
+                        masked_messages.append({"role": hm["role"], "content": masked_hist})
+                    masked_current, vault = prepare_masked_payload(full_user_input, policies, vault=vault)
+                    scaling_applied = vault.scaling_applied
+                    redaction_counts = vault.summary_counts()
+                    sys_prompt = build_masked_cloud_system_prompt(scaling_applied)
+                    cloud_payload = [{"role": "system", "content": sys_prompt}, *masked_messages, {"role": "user", "content": masked_current}]
+                except LeakDetectedError as leak_exc:
+                    # FAIL-CLOSED LEAK GATE: Abort Cloud immediately, log LEAK_ABORT_FALLBACK, reroute strictly LOCAL_LAN
+                    log_audit_event(
+                        action="LEAK_ABORT_FALLBACK",
+                        user_id=user["id"],
+                        username=user["username"],
+                        route_path="LOCAL_LAN",
+                        pii_counts=vault.summary_counts(),
+                        scaling_applied=vault.scaling_applied,
+                        payload_tokens=decision.estimated_tokens,
+                        status="blocked",
+                        detail_safe=str(leak_exc),
+                    )
+                    route_path = "LOCAL_LAN"
+                    detail_safe = "leak_abort_fallback_local"
+                    yield _sse_event(
+                        "meta",
+                        {
+                            "route_path": "LOCAL_LAN",
+                            "reason": "leak_abort_fallback_local",
+                            "leak_abort": True,
+                        },
+                    )
+                else:
+                    provider_name = provider["name"]
+                    used_model = provider["model_name"]
+                    api_key = decrypt_secret(provider["api_key_encrypted"])
+                    rehydrator = StreamRehydrator(vault)
+                    async for raw_chunk in stream_cloud_completion(provider, api_key, cloud_payload):
+                        clean_chunk = rehydrator.feed(raw_chunk)
+                        if clean_chunk:
+                            if first_token_time is None:
+                                first_token_time = time.perf_counter()
+                            output_chunks.append(clean_chunk)
+                            yield _sse_event("delta", {"text": clean_chunk})
+                    tail = rehydrator.flush()
+                    if tail:
+                        output_chunks.append(tail)
+                        yield _sse_event("delta", {"text": tail})
+
+            if route_path == "DIRECT_CLOUD" and provider is not None:
+                provider_name = provider["name"]
+                used_model = provider["model_name"]
+                api_key = decrypt_secret(provider["api_key_encrypted"])
+                cloud_payload = [
+                    {
+                        "role": "system",
+                        "content": "You are SIYAJ Enterprise AI Assistant. Respond accurately and concisely in the user's language.",
+                    },
+                    *history[-12:],
+                    {"role": "user", "content": full_user_input},
+                ]
+                async for chunk in stream_cloud_completion(provider, api_key, cloud_payload):
+                    if first_token_time is None:
+                        first_token_time = time.perf_counter()
+                    output_chunks.append(chunk)
+                    yield _sse_event("delta", {"text": chunk})
+
+            if route_path == "LOCAL_LAN":
+                local_messages = [
+                    {
+                        "role": "system",
+                        "content": "You are SIYAJ Air-Gapped Local Enterprise AI. Respond accurately in the user's language.",
+                    },
+                    *history[-10:],
+                    {"role": "user", "content": full_user_input},
+                ]
+                excluded_nodes: set[str] = set()
+                succeeded = False
+                last_err = ""
+
+                for attempt in range(3):  # Up to 2 pre-first-token failovers
+                    queue_events: list[int] = []
+
+                    async def _on_q(pos: int) -> None:
+                        queue_events.append(pos)
+
+                    node = await scheduler.acquire_node_with_queue(
+                        requested_model=requested_model,
+                        exclude_node_ids=excluded_nodes,
+                        timeout_seconds=60.0,
+                        on_queue_position=_on_q,
+                    )
+                    for qpos in queue_events:
+                        yield _sse_event("queue", {"queue_position": qpos})
+
+                    if node is None:
+                        status_str = "error"
+                        err_msg = (
+                            "No online LAN Worker laptop is currently available to process this local request. "
+                            "Pair a laptop in Admin → Fleet & Nodes (+ Add Laptop) to enable 100% Air-Gapped Local LAN inference."
+                        )
+                        output_chunks.append(err_msg)
+                        yield _sse_event("delta", {"text": err_msg})
+                        break
+
+                    used_node_id = node["id"]
+                    used_node_name = node["display_name"]
+                    used_model = node.get("loaded_model") or requested_model or "local-gguf"
+                    yield _sse_event(
+                        "node",
+                        {
+                            "node_id": used_node_id,
+                            "node_name": used_node_name,
+                            "backend": node["backend"],
+                            "model": used_model,
+                        },
+                    )
+                    got_first = False
+                    node_start = time.perf_counter()
+                    try:
+                        async for chunk in stream_worker_completion(
+                            node,
+                            local_messages,
+                            model_filename=requested_model,
+                        ):
+                            if not got_first:
+                                got_first = True
+                                if first_token_time is None:
+                                    first_token_time = time.perf_counter()
+                            output_chunks.append(chunk)
+                            yield _sse_event("delta", {"text": chunk})
+                        elapsed_node = max(0.05, time.perf_counter() - node_start)
+                        comp_toks = estimate_tokens("".join(output_chunks))
+                        scheduler.release_node(
+                            used_node_id,
+                            latency_ms=int(elapsed_node * 1000),
+                            tokens_per_sec=comp_toks / elapsed_node,
+                            loaded_model=used_model,
+                        )
+                        succeeded = True
+                        break
+                    except Exception as exc:
+                        last_err = str(exc)
+                        scheduler.release_node(used_node_id)
+                        if got_first:
+                            status_str = "error"
+                            yield _sse_event("error", {"message": f"Stream interrupted: {last_err}"})
+                            break
+                        excluded_nodes.add(used_node_id)
+                        continue
+
+                if not succeeded and last_err and not output_chunks:
+                    status_str = "error"
+                    fail_msg = f"Local LAN worker inference failed after failover retries: {last_err}"
+                    output_chunks.append(fail_msg)
+                    yield _sse_event("delta", {"text": fail_msg})
+
+        except Exception as exc:
+            status_str = "error"
+            detail_safe = str(exc)[:200]
+            err_text = f"Inference error: {detail_safe}"
+            output_chunks.append(err_text)
+            yield _sse_event("error", {"message": detail_safe})
+        finally:
+            # Wipe ephemeral vault & linear scaling factor k immediately from RAM
+            vault.wipe()
+
+            total_elapsed = max(0.01, time.perf_counter() - start_time)
+            ttft_ms = int(((first_token_time - start_time) * 1000)) if first_token_time else int(total_elapsed * 1000)
+            final_text = "".join(output_chunks)
+            comp_tokens = estimate_tokens(final_text) if final_text else 0
+            gen_window = max(0.05, time.perf_counter() - (first_token_time or start_time))
+            tps = round(comp_tokens / gen_window, 2) if comp_tokens > 0 else 0.0
+
+            asst_msg_id = str(uuid.uuid4())
+            with db_session() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, conversation_id, role, content, route_path, node_id, model_used,
+                        redaction_summary_json, ttft_ms, tokens_per_sec, prompt_tokens,
+                        completion_tokens, created_at
+                    ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        asst_msg_id,
+                        payload.conversation_id,
+                        final_text,
+                        route_path,
+                        used_node_id,
+                        used_model,
+                        json.dumps(redaction_counts, ensure_ascii=False),
+                        ttft_ms,
+                        tps,
+                        decision.estimated_tokens,
+                        comp_tokens,
+                        utc_now_iso(),
+                    ),
+                )
+                conn.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (utc_now_iso(), payload.conversation_id),
+                )
+
+            log_audit_event(
+                action="CHAT_COMPLETION",
+                user_id=user["id"],
+                username=user["username"],
+                route_path=route_path,
+                node_id=used_node_id,
+                provider_name=provider_name,
+                pii_counts=redaction_counts,
+                scaling_applied=scaling_applied,
+                payload_tokens=decision.estimated_tokens + comp_tokens,
+                latency_ms=int(total_elapsed * 1000),
+                tokens_per_sec=tps,
+                status=status_str,
+                detail_safe=detail_safe,
+            )
+
+            yield _sse_event(
+                "done",
+                {
+                    "message_id": asst_msg_id,
+                    "route_path": route_path,
+                    "node_id": used_node_id,
+                    "node_name": used_node_name,
+                    "model_used": used_model,
+                    "provider_name": provider_name,
+                    "redaction_summary": redaction_counts,
+                    "scaling_applied": scaling_applied,
+                    "ttft_ms": ttft_ms,
+                    "tokens_per_sec": tps,
+                    "prompt_tokens": decision.estimated_tokens,
+                    "completion_tokens": comp_tokens,
+                },
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

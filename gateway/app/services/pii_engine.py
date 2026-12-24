@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+
+class LeakDetectedError(RuntimeError):
+    """Raised when post-masking scan detects any raw vaulted secret still present."""
+
+    def __init__(self, leaked_categories: list[str]) -> None:
+        self.leaked_categories = leaked_categories
+        super().__init__(f"Fail-closed leak gate triggered for categories: {', '.join(leaked_categories)}")
+
+
+@dataclass
+class RedactionVault:
+    """Ephemeral in-memory vault scoped strictly to a single request."""
+
+    token_to_raw: dict[str, str] = field(default_factory=dict)
+    raw_to_token: dict[str, str] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+    category_counters: dict[str, int] = field(default_factory=dict)
+    token_categories: dict[str, str] = field(default_factory=dict)
+    k_factor: float | None = None
+    scaling_applied: bool = False
+    scaled_count: int = 0
+
+    def register(self, category: str, raw_value: str) -> str:
+        norm_key = f"{category}::{_normalize_dedup(category, raw_value)}"
+        existing = self.raw_to_token.get(norm_key)
+        if existing:
+            self.counts[category] = self.counts.get(category, 0) + 1
+            return existing
+        idx = self.category_counters.get(category, 0) + 1
+        self.category_counters[category] = idx
+        token = f"[{category}_{idx}]"
+        self.token_to_raw[token] = raw_value
+        self.raw_to_token[norm_key] = token
+        self.token_categories[token] = category
+        self.counts[category] = self.counts.get(category, 0) + 1
+        return token
+
+    def total_redactions(self) -> int:
+        return sum(self.counts.values()) + self.scaled_count
+
+    def summary_counts(self) -> dict[str, int]:
+        out = dict(self.counts)
+        if self.scaled_count > 0:
+            out["AMT_SCALED"] = self.scaled_count
+        return out
+
+    def wipe(self) -> None:
+        self.token_to_raw.clear()
+        self.raw_to_token.clear()
+        self.counts.clear()
+        self.category_counters.clear()
+        self.token_categories.clear()
+        self.k_factor = None
+        self.scaling_applied = False
+        self.scaled_count = 0
+
+
+def normalize_arabic(text: str) -> str:
+    text = re.sub(r"[\u064B-\u065F\u0670]", "", text)  # Strip diacritics
+    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    text = text.replace("ة", "ه").replace("ى", "ي")
+    return text
+
+
+def _normalize_dedup(category: str, value: str) -> str:
+    v = value.strip()
+    if category in ("IBAN", "PHONE"):
+        return re.sub(r"[\s-]+", "", v).upper()
+    if category == "EMAIL":
+        return v.lower()
+    if category in ("TERM", "ORG"):
+        return normalize_arabic(v).lower()
+    return v
+
+
+def _valid_saudi_id_checksum(id_str: str) -> bool:
+    if len(id_str) != 10 or not id_str.isdigit() or id_str[0] not in ("1", "2"):
+        return False
+    total = 0
+    for i, ch in enumerate(id_str):
+        d = int(ch)
+        if i % 2 == 0:
+            doubled = d * 2
+            total += doubled if doubled < 10 else (doubled // 10 + doubled % 10)
+        else:
+            total += d
+    return total % 10 == 0
+
+
+# Existing token placeholder detector to avoid nested masking
+_EXISTING_TAG_RE = re.compile(r"\[(?:ID|IBAN|VAT|CR|PHONE|EMAIL|ORG|TERM)_\d+\]|\[AMT:[^\]]+\]")
+
+# 1. Saudi IBAN (SA + 22 chars, optional spaces/hyphens)
+_IBAN_RE = re.compile(r"(?<![A-Za-z0-9])SA\d{2}(?:[\s-]?[A-Za-z0-9]){20}(?![A-Za-z0-9])", re.IGNORECASE)
+
+# 2. Saudi VAT (15 digits starting & ending with 3)
+_VAT_RE = re.compile(r"(?<!\d)3\d{13}3(?!\d)")
+
+# 3. Saudi Phone (+966/00966/966/05x... and landlines +966 1x)
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:(?:\+|00)966[\s-]?5\d[\s-]?\d{3}[\s-]?\d{4}|966[\s-]?5\d[\s-]?\d{3}[\s-]?\d{4}|05\d[\s-]?\d{3}[\s-]?\d{4}|(?:\+|00)966[\s-]?1[1-7][\s-]?\d{3}[\s-]?\d{4})(?!\d)"
+)
+
+# 4. Saudi CR (Commercial Registration — context-labeled 10 digits)
+_CR_CONTEXT_RE = re.compile(
+    r"((?:سجل\s*تجاري|السجل\s*التجاري|رقم\s*السجل|C\.?R\.?(?:\s*No\.?|\s*Number)?|CR\s*#?)\s*[:：\-]?\s*)(\d{10})(?!\d)",
+    re.IGNORECASE,
+)
+
+# 5. Saudi National ID / Iqama (10 digits starting with 1 or 2)
+_SA_ID_RE = re.compile(r"(?<!\d)([12]\d{9})(?!\d)")
+
+# 6. Email
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+
+# 7. Organizations (Arabic & English)
+_AR_ORG_PREFIX = r"(?:شركة|مؤسسة|مجموعة|بنك|مصرف|هيئة|وزارة|جامعة|مستشفى|مكتب|دار)"
+_AR_STOP_WORDS = {
+    "في", "على", "عن", "من", "إلى", "الى", "مع", "بقيمة", "بمبلغ", "للعام",
+    "برقم", "والتي", "التي", "الذي", "حيث", "بأن", "ان", "أن", "لديها",
+    "حققت", "وقعت", "أبرمت", "ابرمت", "تأسست", "تاسست", "خلال", "ضد", "بين",
+}
+_AR_ORG_RE = re.compile(
+    rf"(?<![\u0600-\u06FF])({_AR_ORG_PREFIX}(?:\s+[\u0600-\u06FF0-9&\-]+){{1,4}})"
+)
+
+_EN_ORG_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9&.\-]*(?:\s+[A-Z][A-Za-z0-9&.\-]*){0,4}\s+(?:LLC|L\.L\.C\.|Ltd\.?|Limited|Inc\.?|Corp\.?|Corporation|Holdings?|Group|Bank|Co\.?|Company|Capital|Est\.?|Ventures|Partners|Technologies|Solutions|Systems))\b"
+)
+
+
+def _trim_ar_org(match_text: str) -> str:
+    words = match_text.split()
+    kept = [words[0]]
+    for w in words[1:]:
+        cleaned = re.sub(r"[،,.؛:؟!()\"']", "", w)
+        if not cleaned or cleaned in _AR_STOP_WORDS:
+            break
+        kept.append(w)
+    if len(kept) < 2:
+        return ""
+    return " ".join(kept)
+
+
+def _replace_outside_tags(text: str, replacer) -> str:
+    """Apply a text transformer only to segments outside existing [TAG_n] placeholders."""
+    parts: list[str] = []
+    last = 0
+    for m in _EXISTING_TAG_RE.finditer(text):
+        if m.start() > last:
+            parts.append(replacer(text[last : m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    if last < len(text):
+        parts.append(replacer(text[last:]))
+    return "".join(parts)
+
+
+def _build_arabic_normalized_regex(keyword: str) -> re.Pattern[str]:
+    norm = normalize_arabic(keyword.strip())
+    pieces: list[str] = []
+    for ch in norm:
+        if ch == "ا":
+            pieces.append("[اأإآ][\u064B-\u065F\u0670]*")
+        elif ch == "ه":
+            pieces.append("[هة][\u064B-\u065F\u0670]*")
+        elif ch == "ي":
+            pieces.append("[يى][\u064B-\u065F\u0670]*")
+        elif "\u0600" <= ch <= "\u06FF":
+            pieces.append(re.escape(ch) + "[\u064B-\u065F\u0670]*")
+        elif ch.isspace():
+            pieces.append(r"\s+")
+        else:
+            pieces.append(re.escape(ch))
+    pattern = "".join(pieces)
+    if any("a" <= c.lower() <= "z" for c in norm):
+        return re.compile(rf"(?<![A-Za-z0-9_]){pattern}(?![A-Za-z0-9_])", re.IGNORECASE)
+    return re.compile(pattern)
+
+
+def redact_pii(
+    text: str,
+    policies: dict[str, Any],
+    vault: RedactionVault | None = None,
+) -> tuple[str, RedactionVault]:
+    """Scan and replace Saudi PII, corporate entities, and custom keywords with reversible tokens."""
+    if vault is None:
+        vault = RedactionVault()
+
+    rules = policies.get("pii_rules", {})
+    strict_sa_id = bool(policies.get("strict_sa_id_checksum", False))
+    custom_keywords: list[str] = [k for k in policies.get("custom_keywords", []) if isinstance(k, str) and k.strip()]
+
+    out = text
+
+    if rules.get("iban", True):
+        def _sub_iban(seg: str) -> str:
+            def _r(m: re.Match[str]) -> str:
+                raw = m.group(0)
+                compact = re.sub(r"[\s-]+", "", raw)
+                if len(compact) == 24 and compact[:2].upper() == "SA" and compact[2:4].isdigit():
+                    return vault.register("IBAN", raw)
+                return raw
+            return _IBAN_RE.sub(_r, seg)
+        out = _replace_outside_tags(out, _sub_iban)
+
+    if rules.get("vat", True):
+        def _sub_vat(seg: str) -> str:
+            return _VAT_RE.sub(lambda m: vault.register("VAT", m.group(0)), seg)
+        out = _replace_outside_tags(out, _sub_vat)
+
+    if rules.get("phone", True):
+        def _sub_phone(seg: str) -> str:
+            return _PHONE_RE.sub(lambda m: vault.register("PHONE", m.group(0)), seg)
+        out = _replace_outside_tags(out, _sub_phone)
+
+    if rules.get("cr", True):
+        def _sub_cr(seg: str) -> str:
+            def _r(m: re.Match[str]) -> str:
+                return f"{m.group(1)}{vault.register('CR', m.group(2))}"
+            return _CR_CONTEXT_RE.sub(_r, seg)
+        out = _replace_outside_tags(out, _sub_cr)
+
+    if rules.get("sa_id", True):
+        def _sub_id(seg: str) -> str:
+            def _r(m: re.Match[str]) -> str:
+                val = m.group(1)
+                if strict_sa_id and not _valid_saudi_id_checksum(val):
+                    return val
+                return vault.register("ID", val)
+            return _SA_ID_RE.sub(_r, seg)
+        out = _replace_outside_tags(out, _sub_id)
+
+    if rules.get("email", True):
+        def _sub_email(seg: str) -> str:
+            return _EMAIL_RE.sub(lambda m: vault.register("EMAIL", m.group(0)), seg)
+        out = _replace_outside_tags(out, _sub_email)
+
+    if rules.get("org", True):
+        def _sub_ar_org(seg: str) -> str:
+            def _r(m: re.Match[str]) -> str:
+                full = m.group(1)
+                trimmed = _trim_ar_org(full)
+                if not trimmed:
+                    return full
+                suffix = full[len(trimmed):]
+                return vault.register("ORG", trimmed) + suffix
+            return _AR_ORG_RE.sub(_r, seg)
+
+        def _sub_en_org(seg: str) -> str:
+            return _EN_ORG_RE.sub(lambda m: vault.register("ORG", m.group(1)), seg)
+
+        out = _replace_outside_tags(out, _sub_ar_org)
+        out = _replace_outside_tags(out, _sub_en_org)
+
+    if rules.get("custom_terms", True) and custom_keywords:
+        # Sort longest first so multi-word phrases mask cleanly before single words
+        sorted_kw = sorted(set(k.strip() for k in custom_keywords if k.strip()), key=len, reverse=True)
+        for kw in sorted_kw:
+            kw_re = _build_arabic_normalized_regex(kw)
+            def _sub_kw(seg: str, pat: re.Pattern[str] = kw_re) -> str:
+                return pat.sub(lambda m: vault.register("TERM", m.group(0)), seg)
+            out = _replace_outside_tags(out, _sub_kw)
+
+    return out, vault
+
+
+def assert_no_raw_leaks(masked_text: str, vault: RedactionVault) -> None:
+    """Fail-closed post-masking leak scan. Raises LeakDetectedError if any raw secret remains."""
+    leaked_cats: list[str] = []
+    lower_masked = masked_text.lower()
+    norm_masked = normalize_arabic(masked_text).lower()
+
+    for token, raw in vault.token_to_raw.items():
+        if not raw or len(raw.strip()) < 2:
+            continue
+        cat = vault.token_categories.get(token, "SECRET")
+        found = False
+        if cat in ("IBAN", "PHONE"):
+            compact_raw = re.sub(r"[\s-]+", "", raw).lower()
+            compact_masked = re.sub(r"[\s-]+", "", masked_text).lower()
+            if compact_raw and compact_raw in compact_masked:
+                found = True
+        elif cat in ("EMAIL",):
+            if raw.lower() in lower_masked:
+                found = True
+        elif cat in ("TERM", "ORG"):
+            norm_raw = normalize_arabic(raw).lower()
+            if norm_raw and norm_raw in norm_masked:
+                found = True
+        else:
+            if raw in masked_text:
+                found = True
+        if found and cat not in leaked_cats:
+            leaked_cats.append(cat)
+
+    if leaked_cats:
+        raise LeakDetectedError(leaked_cats)

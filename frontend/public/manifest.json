@@ -1,0 +1,16 @@
+{
+  "name": "SIYAJ — Enterprise Local AI Gateway",
+  "short_name": "SIYAJ",
+  "description": "Air-Gapped Local AI Gateway, Distributed LAN Worker Pool & Privacy Proxy",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090B",
+  "theme_color": "#09090B",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
