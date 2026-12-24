@@ -339,6 +339,7 @@ async def send_chat_message(
     low_ocr_warning = bool(min_ocr_conf is not None and min_ocr_conf < 75.0)
 
     full_user_input = payload.content
+    doc_xml = ""
     if attachments:
         doc_xml = format_attached_documents(attachments)
         full_user_input = (
@@ -347,10 +348,21 @@ async def send_chat_message(
             f"{doc_xml}"
         )
 
-    # Offload synchronous CPU/SQLite analysis so event loop remains responsive
-    verified_tools, verified_results, verified_xml_local = await asyncio.to_thread(
-        detect_and_run_verified_calculations, full_user_input
-    )
+    # Offload synchronous CPU/SQLite analysis so event loop remains responsive.
+    # Always parse extracted <ATTACHED_DOCUMENT> tables FIRST so user prompt output-templates
+    # (e.g. a 7-column instruction line) never hijack real PDF/CSV/XLSX table headers.
+    if doc_xml:
+        verified_tools, verified_results, verified_xml_local = await asyncio.to_thread(
+            detect_and_run_verified_calculations, doc_xml
+        )
+        if not verified_tools:
+            verified_tools, verified_results, verified_xml_local = await asyncio.to_thread(
+                detect_and_run_verified_calculations, payload.content
+            )
+    else:
+        verified_tools, verified_results, verified_xml_local = await asyncio.to_thread(
+            detect_and_run_verified_calculations, full_user_input
+        )
     verified_summary = _summarize_verified_calcs(verified_results)
 
     # Isolate RAG when a document is attached so playbook/policy noise never floods local context

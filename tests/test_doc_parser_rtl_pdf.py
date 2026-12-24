@@ -215,3 +215,42 @@ def test_pdf_presentation_forms_farsi_glyphs_and_rag_isolation():
     assert _should_use_rag("ما هي سياسة ZATCA لهذا الملف؟", has_attachments=True) is True
     assert _should_use_rag("اشرح Incoterms 2020", has_attachments=False) is True
 
+
+def test_user_output_template_never_hijacks_cr_as_revenue():
+    """Exact regression: 7-col output-template in prompt + 9-col PDF table with 10-digit CRs & IBANs."""
+    prompt_and_doc = """اعرض النتيجة في 5 أقسام:
+1. جدول تفصيلي لكل الفروع (الـ 10 فروع كاملة):
+الفرع | اسم الجهة | الإيرادات (SAR) | إجمالي التكاليف (SAR) | صافي الربح (SAR) | هامش صافي الربح (%) | الوحدات
+
+<ATTACHED_DOCUMENT filename="sijaj_large_api_test.pdf">
+[Extracted Table 1]
+| / الفرع المشروع | الجهة المتعاقدة | السجل التجاري | رقم الآيبان (IBAN) | الوحدات | الإيرادات (SAR) | COGS (SAR) | OpEx (SAR) | الرواتب (SAR) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Jeddah_Ops | شركة المرسى للخدمات اللوجستية | 4030284910 | SA4420000001234567890123 | 1,200 | 4,000,000 | 2,200,000 | 450,000 | 350,000 |
+| Riyadh_Hub | مجموعة البحر الأحمر القابضة | 1010592831 | SA0380000000608010167519 | 850 | 3,000,000 | 1,800,000 | 350,000 | 250,000 |
+| Dammam_Port | مؤسسة الخليج للشحن البري | 2050448192 | SA1910000000001928374655 | 600 | 2,000,000 | 1,100,000 | 200,000 | 100,000 |
+| Yanbu_Terminal | شركة الشرقية للمناولة | 4030771204 | SA7845000000088192736451 | 350 | 1,000,000 | 500,000 | 120,000 | 80,000 |
+| Khobar_Cold | شركة المسار LLC المبرد | 2050881122 | SA5280000004411223344556 | 420 | 1,800,000 | 950,000 | 180,000 | 170,000 |
+| Madinah_Dist | مؤسسة طيبة للنقل السريع | 4650112233 | SA1120000005566778899001 | 310 | 1,200,000 | 600,000 | 150,000 | 150,000 |
+| Tabuk_Gate | شركة الشمال اللوجستية Corp | 3550445566 | SA9030000009988776655442 | 290 | 1,100,000 | 550,000 | 130,000 | 120,000 |
+| Abha_Supply | مجموعة عسير للتوزيع | 5850778899 | SA6645000001122998877663 | 240 | 900,000 | 450,000 | 100,000 | 100,000 |
+| Jazan_Marine | شركة الجنوب البحرية Holding | 5900123456 | SA3310000007766554433221 | 280 | 1,500,000 | 800,000 | 190,000 | 110,000 |
+| Hail_Center | مؤسسة حائل للإمداد | 3350987654 | SA7720000003344556677884 | 210 | 800,000 | 400,000 | 90,000 | 60,000 |
+</ATTACHED_DOCUMENT>
+"""
+    tools, res, xml = detect_and_run_verified_calculations(prompt_and_doc)
+    assert "income_statement" in tools
+    t = res["income_statement"]["totals"]
+    assert t["revenue"] == "17300000.00"
+    assert t["cogs"] == "9350000.00"
+    assert t["opex"] == "1960000.00"
+    assert t["payroll"] == "1490000.00"
+    assert t["total_costs"] == "12800000.00"
+    assert t["net_profit"] == "4500000.00"
+    assert t["net_margin_pct"] == "26.01"
+    assert t["units"] == "4750"
+    assert res["income_statement"]["top_branch_by_profit"] == "Jeddah_Ops"
+    assert res["income_statement"]["top_branch_by_margin"] == "Hail_Center"
+    assert "TOP_BRANCH_BY_PROFIT: Jeddah_Ops (1,000,000.00)" in xml
+    assert "TOP_BRANCH_BY_MARGIN: Hail_Center (31.25%)" in xml
+

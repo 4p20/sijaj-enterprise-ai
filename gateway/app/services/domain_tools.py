@@ -435,6 +435,8 @@ def _parse_header_role(header: str) -> str | None:
         return "entity"
     if any(k in h for k in ("السجل التجاري", "سجل تجاري", "c.r", "cr")):
         return "cr"
+    if any(k in h for k in ("الرقم الضريبي", "الرقم الضريبى", "ضريبي", "vat", "tax id", "tax number")):
+        return "vat_id"
     if any(k in h for k in ("الآيبان", "الايبان", "iban")):
         return "iban"
     if any(k in h for k in ("اسم الفرع", "الفرع", "فرع", "المشروع", "branch", "region", "city", "منطقة", "المدينة")):
@@ -683,18 +685,15 @@ def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
                     or re.match(r"^\[Extracted Table\s+\d+\]$", rline, re.IGNORECASE)
                 ):
                     continue
-                if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("#"):
+                if rline.startswith("</ATTACHED_DOCUMENT") or rline.startswith("<ATTACHED_DOCUMENT") or rline.startswith("#"):
                     break
-                # Once inside a pipe-delimited Markdown table, ignore/stop at non-pipe narrative lines!
+                # Strict header-to-data adjacency: a pipe-delimited table header MUST stay on pipe rows
+                # (prevents a user prompt's output-template line from matching PDF rows further down).
                 if table_is_pipe and "|" not in rline:
-                    if branches:
-                        break
-                    continue
+                    break
                 rcells = _split_row_cells(rline)
                 if len(rcells) < 2:
-                    if branches:
-                        break
-                    continue
+                    break
                 if branches:
                     has_large_amount = bool(re.search(r"\d,\d{3}|\b\d{4,}\b", rline))
                     if not has_large_amount:
@@ -710,22 +709,35 @@ def _extract_branch_tables(text: str) -> list[dict[str, Any]]:
                             )
                             if header_hits >= 1 or len(rcells) >= 3:
                                 break
+                # Strict column-count match for pipe tables so a 9-col PDF row can NEVER map onto a 7-col header
+                if table_is_pipe and len(rcells) != len(cells):
+                    if branches:
+                        break
+                    break
                 row_dict: dict[str, Any] = {}
                 if len(rcells) >= len(cells):
                     for col_idx, role in role_map.items():
+                        if role in ("cr", "vat_id", "iban"):
+                            continue
                         if col_idx < len(rcells):
                             row_dict[role] = rcells[col_idx]
                 else:
                     row_dict["branch"] = rcells[0]
-                    nums = [c for c in rcells[1:] if re.search(r"\d", c)]
+                    nums = [c for c in rcells[1:] if re.search(r"\d", c) and not re.match(r"^SA\d{2}", c.strip(), re.IGNORECASE)]
                     if len(nums) >= len(numeric_roles_ordered):
                         tail = nums[-len(numeric_roles_ordered) :]
                         for role, val in zip(numeric_roles_ordered, tail):
                             row_dict[role] = val
                     else:
                         for col_idx, role in role_map.items():
+                            if role in ("cr", "vat_id", "iban"):
+                                continue
                             if col_idx < len(rcells):
                                 row_dict[role] = rcells[col_idx]
+                # Defensive guard: never accept an unformatted 10-digit CR/ID or IBAN as revenue
+                raw_rev = str(row_dict.get("revenue") or "").strip()
+                if re.match(r"^\d{10}$", raw_rev) or re.match(r"^SA\d{2}", raw_rev, re.IGNORECASE):
+                    continue
                 label = str(row_dict.get("branch") or "").strip().lower()
                 if label in ("total", "totals", "sum", "الإجمالي", "الاجمالي", "المجموع", "الإجمالي الكلي", "الاجمالي الكلي"):
                     continue
