@@ -1,0 +1,60 @@
+name: Build & Attach Windows Release Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach assets to"
+        required: true
+        default: "v2.0.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend production bundle
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package SIYAJ-Windows.zip
+        shell: pwsh
+        run: |
+          .\scripts\package-app.ps1 -SkipFrontendBuild
+
+      - name: Package sijaj-worker.zip
+        shell: pwsh
+        run: |
+          $Stage = Join-Path $env:TEMP ("sijaj_worker_" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path (Join-Path $Stage "worker") | Out-Null
+          robocopy worker (Join-Path $Stage "worker") /E /XD __pycache__ bin models /XF *.pyc *.gguf *.log node_config.json | Out-Null
+          if (Test-Path "scripts\setup-worker.ps1") {
+            Copy-Item "scripts\setup-worker.ps1" (Join-Path $Stage "setup-worker.ps1") -Force
+          }
+          Compress-Archive -Path (Join-Path $Stage "*") -DestinationPath "dist\sijaj-worker.zip" -CompressionLevel Optimal -Force
+          Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          gh release upload $env:TAG_NAME dist\SIYAJ-Windows.zip dist\sijaj-worker.zip --clobber
