@@ -107,11 +107,20 @@ _PHONE_RE = re.compile(
     r"(?<!\d)(?:(?:\+|00)966[\s-]?5\d[\s-]?\d{3}[\s-]?\d{4}|966[\s-]?5\d[\s-]?\d{3}[\s-]?\d{4}|05\d[\s-]?\d{3}[\s-]?\d{4}|(?:\+|00)966[\s-]?1[1-7][\s-]?\d{3}[\s-]?\d{4})(?!\d)"
 )
 
-# 4. Saudi CR (Commercial Registration — context-labeled 10 digits, optional parenthetical alias)
+# 4. Saudi CR (Commercial Registration — context-labeled 10 digits, optional parenthetical alias & table/KV separators)
 _CR_CONTEXT_RE = re.compile(
-    r"((?:سجل\s*تجاري|السجل\s*التجاري|ب?رقم\s*(?:ال)?سجل(?:\s*التجاري)?|C\.?R\.?(?:\s*No\.?|\s*Number)?|CR\s*#?)(?:\s*\([^)]{1,16}\))?\s*[:：\-]?\s*)(\d{10})(?!\d)",
+    r"((?:سجل\s*تجاري|السجل\s*التجاري|ب?رقم\s*(?:ال)?سجل(?:\s*التجاري)?|C\.?R\.?(?:\s*No\.?|\s*Number)?|CR\s*#?)(?:\s*\([^)]{1,16}\))?(?:\s*[:：\-|,\t]\s*|\s+))(\d{10})(?!\d)",
     re.IGNORECASE,
 )
+_COMMERCIAL_LINE_CTX_RE = re.compile(
+    r"(?:مورد|شركة|مؤسسة|تجاري|فاتورة|أمر\s*شراء|supplier|vendor|invoice|company|commercial|\bcr\b)",
+    re.IGNORECASE,
+)
+_PERSONAL_ID_LINE_CTX_RE = re.compile(
+    r"(?:هوية|إقامة|اقامة|national\s*id|iqama|المسؤول)",
+    re.IGNORECASE,
+)
+_SA_CR_PREFIX_RE = re.compile(r"(?<!\d)((?:1010|2050|4030)\d{6})(?!\d)")
 
 # Person name label patterns (Arabic & English)
 _PERSON_AR_LABEL_RE = re.compile(
@@ -316,6 +325,17 @@ def redact_pii(
             return _CR_CONTEXT_RE.sub(_r, seg)
         out = _replace_outside_tags(out, _sub_cr)
         out = _redact_cr_table_columns(out, vault)
+
+        # Commercial-context fallback: classify 1010/2050/4030 10-digit numbers as CR (not NATIONAL_ID)
+        cr_lines: list[str] = []
+        for ln in out.splitlines():
+            if _COMMERCIAL_LINE_CTX_RE.search(ln) and not _PERSONAL_ID_LINE_CTX_RE.search(ln):
+                ln = _replace_outside_tags(
+                    ln,
+                    lambda seg: _SA_CR_PREFIX_RE.sub(lambda m: vault.register("CR", m.group(1)), seg),
+                )
+            cr_lines.append(ln)
+        out = "\n".join(cr_lines)
 
     if rules.get("sa_id", True):
         def _sub_id(seg: str) -> str:

@@ -49,6 +49,28 @@ export const EmailDraftCard: React.FC<{
     }
   };
 
+  const handleSaveEdit = async () => {
+    setBusy(true);
+    try {
+      const updated = await apiRequest<EmailDraftItem>(`/api/v1/user/email/drafts/${draft.id}/edit`, {
+        method: "POST",
+        body: JSON.stringify({
+          to_addresses: parseAddrs(toText),
+          cc_addresses: parseAddrs(ccText),
+          subject,
+          body_text: bodyText,
+        }),
+      });
+      onUpdated(updated);
+      setEditing(false);
+      notify("Draft updated & logged", "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Save failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleReject = async () => {
     setBusy(true);
     try {
@@ -156,8 +178,8 @@ export const EmailDraftCard: React.FC<{
 
         {isPending && (
           <div className="pt-2 border-t border-subtle/60 flex items-center justify-between gap-2 flex-wrap">
-            {emailConfigured ? (
-              <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              {emailConfigured && (
                 <button
                   type="button"
                   disabled={busy}
@@ -167,27 +189,39 @@ export const EmailDraftCard: React.FC<{
                   <Send size={12} strokeWidth={1.5} />
                   <span>{busy ? t("emailSending") : t("emailApproveSend")}</span>
                 </button>
+              )}
+              {editing && (
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => setEditing((v) => !v)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-subtle bg-surface text-xs text-txtsecondary hover:text-txtprimary"
+                  onClick={() => void handleSaveEdit()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#F59E0B]/40 bg-[rgba(245,158,11,0.12)] text-[#F59E0B] text-xs font-medium disabled:opacity-50"
                 >
-                  <Edit3 size={12} strokeWidth={1.5} />
-                  <span>{editing ? t("emailCancelEdit") : t("emailEditDraft")}</span>
+                  <Check size={12} strokeWidth={1.5} />
+                  <span>Save Edit</span>
                 </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleReject()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-subtle text-xs text-txtmuted hover:text-[#EF4444]"
-                >
-                  <X size={12} strokeWidth={1.5} />
-                  <span>{t("emailRejectDraft")}</span>
-                </button>
-              </div>
-            ) : (
-              <div className="flex items-center justify-between gap-2 w-full flex-wrap">
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setEditing((v) => !v)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-subtle bg-surface text-xs text-txtsecondary hover:text-txtprimary"
+              >
+                <Edit3 size={12} strokeWidth={1.5} />
+                <span>{editing ? t("emailCancelEdit") : t("emailEditDraft")}</span>
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleReject()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-subtle text-xs text-txtmuted hover:text-[#EF4444]"
+              >
+                <X size={12} strokeWidth={1.5} />
+                <span>{t("emailRejectDraft")}</span>
+              </button>
+            </div>
+            {!emailConfigured && (
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-[11px] text-txtmuted">{t("emailConnectHint")}</span>
                 <button
                   type="button"

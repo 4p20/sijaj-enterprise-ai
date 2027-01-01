@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Any, AsyncIterator
 
@@ -28,6 +29,83 @@ class WarRoomDraftEmailRequest(BaseModel):
 
 def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_PRIORITY_SHEET_RE = re.compile(
+    r"(?:terms|pii|supplier|vendor|summary|budget|contract|clause|شروط|ملخص|ميزانية|موردين)",
+    re.IGNORECASE,
+)
+
+
+def _resolve_effective_language(requested_lang: str, objective: str, combined_text: str) -> str:
+    req = (requested_lang or "").lower().strip()
+    if req.startswith("ar"):
+        return "ar"
+    if _ARABIC_CHAR_RE.search(objective or ""):
+        return "ar"
+    sample = (combined_text or "")[:8000]
+    ar_cnt = len(_ARABIC_CHAR_RE.findall(sample))
+    lat_cnt = len(_LATIN_CHAR_RE.findall(sample))
+    total_alpha = ar_cnt + lat_cnt
+    if ar_cnt >= 20 and total_alpha > 0 and (ar_cnt / total_alpha) >= 0.15:
+        return "ar"
+    return "en"
+
+
+def _prepare_document_context(raw_combined_text: str, max_chars: int = 32000) -> str:
+    """Keep full multi-sheet content whenever within context budget; if oversized, keep all priority sheets in full and head+tail of others."""
+    text = raw_combined_text or ""
+    if len(text) <= max_chars:
+        return text
+
+    sections = re.split(r"(?=(?:^|\n)(?:#\s*Sheet:|===\s*DOCUMENT:))", text)
+    sections = [s.strip() for s in sections if s.strip()]
+    if len(sections) <= 1:
+        head_n = int(max_chars * 0.65)
+        tail_n = max_chars - head_n - 80
+        return text[:head_n] + "\n\n... [truncated middle] ...\n\n" + text[-max(0, tail_n):]
+
+    priority_secs: list[tuple[int, str]] = []
+    other_secs: list[tuple[int, str]] = []
+    for idx, sec in enumerate(sections):
+        first_line = sec.splitlines()[0] if sec else ""
+        if _PRIORITY_SHEET_RE.search(first_line):
+            priority_secs.append((idx, sec))
+        else:
+            other_secs.append((idx, sec))
+
+    priority_cap = int(max_chars * 0.55)
+    allocated: dict[int, str] = {}
+    used = 0
+    for idx, sec in priority_secs:
+        if used + len(sec) <= priority_cap:
+            allocated[idx] = sec
+            used += len(sec)
+        else:
+            budget_each = max(800, (priority_cap - used) // max(1, len(priority_secs) - len(allocated)))
+            if len(sec) <= budget_each:
+                allocated[idx] = sec
+                used += len(sec)
+            else:
+                h = int(budget_each * 0.6)
+                t = max(200, budget_each - h - 40)
+                allocated[idx] = sec[:h] + "\n... [sheet excerpt] ...\n" + sec[-t:]
+                used += len(allocated[idx])
+
+    remaining = max(1000, max_chars - used)
+    if other_secs:
+        per_other = max(600, remaining // len(other_secs))
+        for idx, sec in other_secs:
+            if len(sec) <= per_other:
+                allocated[idx] = sec
+            else:
+                h = int(per_other * 0.6)
+                t = max(200, per_other - h - 50)
+                allocated[idx] = sec[:h] + "\n... [rows omitted; see VERIFIED_FACT_LEDGER] ...\n" + sec[-t:]
+
+    return "\n\n".join(allocated[i] for i in sorted(allocated))
 
 
 def _build_fallback_risks(ledger: dict[str, Any], language: str) -> list[dict[str, Any]]:
@@ -299,19 +377,37 @@ async def run_war_room(
             # Prepare citable verified ledger text (scaled if cloud masking active)
             k_for_llm = vault.k_factor if (routing_mode == "cloud" and vault.scaling_applied) else None
             ledger_xml = fact_ledger.format_fact_ledger_for_llm(ledger, k_factor=k_for_llm)
-            lang_hint = "Arabic" if language == "ar" else "English"
-            # Compact doc snippet (focus on clauses & structure)
-            doc_excerpt = raw_combined_text[:10000]
+            effective_language = _resolve_effective_language(language, objective, raw_combined_text)
+            lang_hint = "Arabic" if effective_language == "ar" else "English"
+            lang_rule = (
+                "LANGUAGE REQUIREMENT: Write ALL human-readable JSON string values (summary, title, detail, winner, "
+                "executive_summary, recommendation, trade_offs, negotiation_levers, split_award_option, "
+                "action_email.subject, action_email.body) in clear, professional Arabic. "
+                "Keep JSON keys, severity/category enums, currency codes (SAR), and [F-XX] citations exact."
+                if effective_language == "ar"
+                else "Write ALL human-readable JSON string values in clear, executive English."
+            )
+            # Keep ALL sheets/sections (especially Supplier Terms, Penalties, Warranties, Budget Summary)
+            doc_context = _prepare_document_context(raw_combined_text, max_chars=32000)
 
             # --------------------------------------------------------------
             # STAGE 3: risk_analyst (Sequential LLM Pass 1 — Focused Role)
             # --------------------------------------------------------------
             yield _sse("stage_start", {"stage": "risk_analyst", "step_order": 3, "label": "Risk Analyst (Pass 1)"})
             risk_sys = (
-                "You are SIYAJ Risk Analyst (Pass 1). Analyze ONLY the provided Verified Fact Ledger and document clauses. "
-                "Identify commercial, legal, financial, and operational risks (e.g. prepayment exposure, lead-time risk, "
-                "missing VAT, single-source dependency, arithmetic discrepancy). "
+                "You are SIYAJ Risk Analyst (Pass 1). Analyze ALL sheets/sections of <DOCUMENT_CLAUSES> "
+                "(quotes, supplier commercial terms, payment terms, delay penalties, warranties, and budget summary) "
+                "together with <VERIFIED_FACT_LEDGER>. "
+                "Start from [SUMMARY] facts at the top of <VERIFIED_FACT_LEDGER>. "
+                "NEVER confuse an Item Code (e.g. LOG-201) with a Supplier, and NEVER treat a single line-item row as a supplier's full bundle total. "
+                "Only flag unit/arithmetic errors when the verified ledger explicitly shows a numeric delta or mismatch. "
+                "Identify commercial, legal, financial, and operational risks — you MUST explicitly check and surface: "
+                "(1) payment-term exposure for every supplier (e.g. high upfront % such as 60% or 100% upfront/pre-shipment vs Net 30/45), "
+                "(2) lead-time and delivery risk of the cheapest / recommended supplier (compared against the fastest supplier, not only secondary suppliers), "
+                "(3) missing delay penalties and short warranties vs competing offers, and "
+                "(4) over-budget bids vs approved budget. "
                 "EVERY numeric figure MUST be copied verbatim from <VERIFIED_FACT_LEDGER> and cite its [F-XX] ID. "
+                f"{lang_rule} "
                 f"Respond in {lang_hint} as VALID JSON matching exactly:\n"
                 '{"summary": "...", "risks": [{"severity": "CRITICAL|HIGH|MEDIUM|INFO", "category": "commercial|legal|financial|operational", '
                 '"title": "...", "detail": "...", "fact_ids": ["F-01"]}]}'
@@ -319,7 +415,7 @@ async def run_war_room(
             risk_user = (
                 f"OBJECTIVE: {objective}\n\n"
                 f"{ledger_xml}\n\n"
-                f"<DOCUMENT_CLAUSES>\n{doc_excerpt}\n</DOCUMENT_CLAUSES>"
+                f"<DOCUMENT_CLAUSES>\n{doc_context}\n</DOCUMENT_CLAUSES>"
             )
             pass1 = await run_focused_llm_pass(
                 messages=[{"role": "system", "content": risk_sys}, {"role": "user", "content": risk_user}],
@@ -371,7 +467,7 @@ async def run_war_room(
             if isinstance(parsed_p1.get("risks"), list) and parsed_p1["risks"]:
                 risks_list = parsed_p1["risks"][:12]
             else:
-                risks_list = _build_fallback_risks(ledger, language)
+                risks_list = _build_fallback_risks(ledger, effective_language)
 
             audit_replay.append_audit_event(
                 run_id=run_id,
@@ -417,10 +513,15 @@ async def run_war_room(
             # --------------------------------------------------------------
             yield _sse("stage_start", {"stage": "decision_strategist", "step_order": 4, "label": "Decision Strategist (Pass 2)"})
             strat_sys = (
-                "You are SIYAJ Decision Strategist (Pass 2). Using ONLY <VERIFIED_FACT_LEDGER> and Pass 1 risks, "
-                "produce an executive Decision Brief (winner, recommendation, trade-offs, split award / negotiation lever) "
+                "You are SIYAJ Decision Strategist (Pass 2). Using <VERIFIED_FACT_LEDGER>, ALL sheets/sections in <DOCUMENT_CLAUSES> "
+                "(including payment terms, delay penalties, warranties, and budget summary), and Pass 1 risks, "
+                "produce an executive Decision Brief (winner, executive summary, recommendation, trade-offs, Split Award option, negotiation levers) "
                 "plus a concise negotiation/action email draft. "
+                "Base comparisons strictly on the [SUMMARY] facts at the top of <VERIFIED_FACT_LEDGER> "
+                "(supplier full-bundle totals, approved budget variance, average lead times, and Split Award optimal total). "
+                "NEVER confuse an Item Code (e.g. LOG-201) with a Supplier, and NEVER report a single line item as a supplier's total price. "
                 "Cite [F-XX] IDs verbatim and NEVER invent or alter numbers. "
+                f"{lang_rule} "
                 f"Respond in {lang_hint} as VALID JSON matching exactly:\n"
                 '{"winner": "...", "executive_summary": "...", "recommendation": "...", '
                 '"trade_offs": ["..."], "negotiation_levers": ["..."], "split_award_option": "...", '
@@ -430,6 +531,7 @@ async def run_war_room(
             strat_user = (
                 f"OBJECTIVE: {objective}\n\n"
                 f"{ledger_xml}\n\n"
+                f"<DOCUMENT_CLAUSES>\n{doc_context}\n</DOCUMENT_CLAUSES>\n\n"
                 f"<PASS_1_RISKS>\n{json.dumps(risks_list, ensure_ascii=False)}\n</PASS_1_RISKS>"
             )
             pass2 = await run_focused_llm_pass(
@@ -452,6 +554,11 @@ async def run_war_room(
 
             strat_output_text = pass2["text"]
             parsed_p2 = extract_json_object(strat_output_text) or {}
+            default_subj = (
+                f"مفاوضات وتوضيح الشروط — {doc_names[:60]}"
+                if effective_language == "ar"
+                else f"Negotiation & Clarification — {doc_names[:60]}"
+            )
             if parsed_p2:
                 decision_brief = {
                     "winner": str(parsed_p2.get("winner") or ""),
@@ -463,14 +570,16 @@ async def run_war_room(
                     "cited_facts": [str(x) for x in (parsed_p2.get("cited_facts") or [])][:20],
                     "action_email": parsed_p2.get("action_email") if isinstance(parsed_p2.get("action_email"), dict) else {
                         "to": [],
-                        "subject": f"Negotiation & Clarification — {doc_names[:60]}",
+                        "subject": default_subj,
                         "body": str(parsed_p2.get("recommendation") or ""),
                     },
                 }
             else:
                 decision_brief = {
                     "winner": "",
-                    "executive_summary": strat_output_text.strip()[:1800] or pass2["error"] or "No model output received.",
+                    "executive_summary": strat_output_text.strip()[:1800] or pass2["error"] or (
+                        "لم يتم استلام مخرجات من النموذج." if effective_language == "ar" else "No model output received."
+                    ),
                     "recommendation": "",
                     "trade_offs": [],
                     "negotiation_levers": [],
@@ -478,7 +587,7 @@ async def run_war_room(
                     "cited_facts": [f["fact_id"] for f in (ledger.get("facts") or [])[:6]],
                     "action_email": {
                         "to": [],
-                        "subject": f"Action / Negotiation Brief — {doc_names[:60]}",
+                        "subject": default_subj,
                         "body": strat_output_text.strip()[:2000],
                     },
                 }

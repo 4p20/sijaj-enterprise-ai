@@ -4,6 +4,15 @@ All notable changes to **SIYAJ (سياج)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [2.0.1] — 2027-01-02
+
+### Fixed
+- **Metadata-Above-Table Excel Header Detection (`doc_parser.py` & `fact_ledger.py`)**: Generic header-row scoring splits top title banners and `Key: Value` metadata blocks cleanly from the true line-item header row so PO/Invoice spreadsheets never mislabel columns as `تاريخ المستند` or `2027-01-02`.
+- **Red-Flag Radar Line-Item Diff & Grand Total Drift (`radar_diff.py` & `routers/radar.py`)**: Excludes summary total rows (`الإجمالي الكلي`, `Grand Total`) from line-item alignment, computes exact `Decimal` deltas for Unit Price Hikes (`+5,400 SAR (+450/unit)`, `+10%`), Quantity Mismatches, Added/Unapproved Line Items (`HIGH`), Missing Line Items (`MEDIUM`), Payment Term downgrades (`Due in 5 Days` vs `Net 45`), and both pre-VAT & incl.-VAT Grand Total drift (`+12,000` pre-VAT / `+13,800` incl. VAT, `+14.02%`). Enforces Arabic language parity and defaults dispute emails to the verified Baseline email.
+- **Privacy `CR` vs `NATIONAL_ID` Classification (`pii_engine.py`)**: Classifies 10-digit Commercial Registration numbers adjacent to `السجل التجاري`/`CR` (including pipe/table/KV separators) and `1010`/`2050`/`4030` numbers in commercial header context under `CR` rather than `NATIONAL_ID` while preserving full masking.
+- **War Room Risk Coverage & Unit/Summary/Truncation Fixes (`fact_ledger.py`, `number_verifier.py`, `war_room.py`)**: Currency headers containing `%` (`ضريبة 15% (SAR)`) are tagged `SAR` (not `%`); added `SUMIF`/`AVERAGEIF`/`COUNTIF` evaluation, top-level RFQ supplier bundle & Split Award summaries, multi-sheet non-truncation, Arabic language parity, and explicit payment-term & cheapest-supplier lead-time risk instructions.
+- **Audit Replay HITL Recording (`audit_replay.py`, `email_agent.py`, `email_routes.py`, `EmailDraftCard.tsx`, `AuditReplayView.tsx`)**: Added `POST /api/v1/user/email/drafts/{draft_id}/edit` so editing, rejecting, or approving/sending a HITL draft from War Room or Red-Flag Radar always updates `hitl_decision`, `hitl_actor`, and `hitl_decided_at` on the linked `audit_runs` row and HTML export.
+
 ## [2.0.0] — 2027-01-01
 
 ### Added

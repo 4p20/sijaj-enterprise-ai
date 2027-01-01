@@ -258,6 +258,32 @@ def record_hitl_decision(
             "SELECT run_id, user_id, username FROM audit_runs WHERE hitl_draft_id = ?",
             (draft_id,),
         ).fetchall()
+        # Fallback: look up draft's conversation_id / message_id to link War Room or Radar runs
+        if not rows:
+            drow = conn.execute(
+                "SELECT conversation_id, message_id FROM email_drafts WHERE id = ?",
+                (draft_id,),
+            ).fetchone()
+            if drow:
+                cand_rid = ""
+                msg_id = str(drow["message_id"] or "").strip()
+                conv_id = str(drow["conversation_id"] or "").strip()
+                if msg_id.startswith("RUN-"):
+                    cand_rid = msg_id
+                elif ":" in conv_id:
+                    tail = conv_id.split(":", 1)[1].strip()
+                    if tail.startswith("RUN-"):
+                        cand_rid = tail
+                if cand_rid:
+                    rows = conn.execute(
+                        "SELECT run_id, user_id, username FROM audit_runs WHERE run_id = ?",
+                        (cand_rid,),
+                    ).fetchall()
+                    if rows:
+                        conn.execute(
+                            "UPDATE audit_runs SET hitl_draft_id = ? WHERE run_id = ?",
+                            (draft_id, cand_rid),
+                        )
 
     if rows:
         last_run_id = None
@@ -493,6 +519,10 @@ def render_printable_audit_html(export_data: dict[str, Any]) -> str:
     )
     ent_counts = priv.get("entities_by_type") or {}
     ent_str = ", ".join(f"{k}: {v}" for k, v in ent_counts.items() if v) or "0"
+    hitl_dec = str(export_data.get("hitl_decision") or "").strip()
+    hitl_actor = str(export_data.get("hitl_actor") or "").strip()
+    hitl_at = str(export_data.get("hitl_decided_at") or "").strip()
+    hitl_display = " · ".join(x for x in (hitl_dec, hitl_actor, hitl_at) if x) if hitl_dec else "N/A"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -519,7 +549,7 @@ def render_printable_audit_html(export_data: dict[str, Any]) -> str:
     <div><strong>Route / Model:</strong> <span class="mono">{esc(str(export_data['route_path']))} · {esc(str(export_data['model_used']))}</span></div>
     <div><strong>Verification:</strong> <span class="badge mono">{esc(str(export_data['verification_status']))}</span> ({verif.get('verified_count', 0)} verified / {verif.get('flagged_count', 0)} flagged)</div>
     <div><strong>Entities Masked:</strong> <span class="mono">{esc(ent_str)}</span></div>
-    <div><strong>HITL Decision:</strong> <span class="mono">{esc(str(export_data.get('hitl_decision') or 'N/A'))}</span></div>
+    <div><strong>HITL Decision:</strong> <span class="mono">{esc(hitl_display)}</span></div>
   </div>
   <h2>Timeline Steps</h2>
   <table><thead><tr><th>#</th><th>Stage</th><th>Status</th><th>Duration</th><th>Timestamp</th></tr></thead><tbody>{ev_rows}</tbody></table>

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from gateway.app.db import db_session, load_all_policies
+from gateway.app.routers.war_room import _resolve_effective_language
 from gateway.app.security import get_current_user
 from gateway.app.services import audit_replay, email_agent, fact_ledger, number_verifier, privacy_xray, radar_diff
 from gateway.app.services.inference_bridge import extract_json_object, run_focused_llm_pass
@@ -147,10 +148,17 @@ async def compare_radar_documents(
         )
 
         # 3. Single focused LLM risk summary & vendor clarification draft
+        effective_language = _resolve_effective_language(language, "", raw_combined)
+        baseline_emails = [str(x).strip() for x in (diff_res.get("baseline_emails") or []) if str(x).strip()]
+        default_subj = (
+            f"إشعار تحفظ وطلب تصحيح — {doc_a['filename']} مقابل {doc_b['filename']}"
+            if effective_language == "ar"
+            else f"Dispute / Clarification — {doc_a['filename']} vs {doc_b['filename']}"
+        )
         llm_summary = ""
         suggested_email: dict[str, Any] = {
-            "to": [],
-            "subject": f"Dispute / Clarification — {doc_a['filename']} vs {doc_b['filename']}",
+            "to": baseline_emails[:3],
+            "subject": default_subj,
             "body": "",
         }
         llm_error = ""
@@ -175,11 +183,20 @@ async def compare_radar_documents(
         ]
 
         if not skip_llm and diff_res["flags"]:
-            lang_hint = "Arabic" if language == "ar" else "English"
+            lang_hint = "Arabic" if effective_language == "ar" else "English"
+            lang_rule = (
+                "LANGUAGE REQUIREMENT: Write ALL human-readable JSON string values (impact_summary, recommended_action, "
+                "email.subject, email.body) in clear, professional Arabic. Keep JSON keys, currency codes (SAR), "
+                "and exact numbers/deltas verbatim."
+                if effective_language == "ar"
+                else "Write ALL human-readable JSON string values in clear, executive English."
+            )
             sys_prompt = (
                 "You are SIYAJ Red-Flag Radar Procurement Auditor. Explain ONLY the business impact of the deterministic "
                 "Python flags provided below, and draft a concise vendor clarification/dispute email. "
+                "Address the dispute email strictly to the verified Baseline email (NEVER to a flagged/spoofed target email). "
                 "NEVER invent extra numbers or alter any delta/percentage. "
+                f"{lang_rule} "
                 f"Respond in {lang_hint} as VALID JSON:\n"
                 '{"impact_summary": "...", "recommended_action": "...", '
                 '"email": {"to": [], "subject": "...", "body": "..."}}'
@@ -187,6 +204,7 @@ async def compare_radar_documents(
             user_prompt = (
                 f"PRESET: {preset}\n"
                 f"FILES: {doc_a['filename']} vs {doc_b['filename']}\n"
+                f"VERIFIED_BASELINE_EMAILS: {json.dumps(baseline_emails, ensure_ascii=False)}\n"
                 f"KPIS: {json.dumps(diff_res['kpis'], ensure_ascii=False)}\n"
                 f"DETERMINISTIC_FLAGS:\n{json.dumps(flags_brief, ensure_ascii=False)}"
             )
@@ -216,8 +234,18 @@ async def compare_radar_documents(
                         to_v = em.get("to") or []
                         if isinstance(to_v, str):
                             to_v = [to_v]
+                        clean_to = [str(x).strip() for x in to_v if str(x).strip()]
+                        # Always prefer verified baseline email if identity fraud flagged EMAIL mismatch
+                        has_email_fraud = any(
+                            fl["flag_code"] == "CRITICAL_FRAUD_FLAG" and fl["field"] == "EMAIL"
+                            for fl in diff_res["flags"]
+                        )
+                        if has_email_fraud and baseline_emails:
+                            clean_to = baseline_emails[:3]
+                        elif not clean_to:
+                            clean_to = baseline_emails[:3]
                         suggested_email = {
-                            "to": [str(x).strip() for x in to_v if str(x).strip()],
+                            "to": clean_to,
                             "subject": str(em.get("subject") or suggested_email["subject"]),
                             "body": str(em.get("body") or ""),
                         }
@@ -226,7 +254,7 @@ async def compare_radar_documents(
         elif not diff_res["flags"]:
             llm_summary = (
                 "No anomalies, identity changes, price hikes, or commercial term shifts were detected between the two documents."
-                if language != "ar"
+                if effective_language != "ar"
                 else "لم يتم رصد أي مخالفات أو تغييرات في الآيبان أو الأسعار أو الشروط التجارية بين المستندين."
             )
 
@@ -234,18 +262,33 @@ async def compare_radar_documents(
         if not suggested_email.get("body") and diff_res["flags"]:
             bullet_lines = [
                 f"- [{fl['severity']}] {fl['title']}: {fl['baseline_value']} → {fl['target_value']} {fl['delta_amount']}".strip()
-                for fl in diff_res["flags"][:10]
+                for fl in diff_res["flags"][:12]
             ]
-            suggested_email["body"] = (
-                "Hello,\n\nDuring our automated PO/Invoice audit we identified the following discrepancies requiring clarification before approval:\n\n"
-                + "\n".join(bullet_lines)
-                + "\n\nPlease confirm and reissue the corrected document.\n"
-            )
+            if effective_language == "ar":
+                suggested_email["body"] = (
+                    "تحية طيبة،\n\nأثناء المطابقة الآلية بين أمر الشراء والفاتورة تم رصد الفروقات والملاحظات التالية التي تتطلب التوضيح والتصحيح قبل الاعتماد أو الصرف:\n\n"
+                    + "\n".join(bullet_lines)
+                    + "\n\nيرجى مراجعة البنود أعلاه وتزويدنا بالمستند المصحح وتأكيد البيانات البنكية عبر القناة الرسمية.\n"
+                )
+            else:
+                suggested_email["body"] = (
+                    "Hello,\n\nDuring our automated PO/Invoice audit we identified the following discrepancies requiring clarification before approval:\n\n"
+                    + "\n".join(bullet_lines)
+                    + "\n\nPlease confirm and reissue the corrected document.\n"
+                )
         if not llm_summary and diff_res["flags"]:
-            llm_summary = (
-                f"Detected {diff_res['kpis']['critical_flags']} critical, {diff_res['kpis']['high_flags']} high, "
-                f"and {diff_res['kpis']['info_flags']} informational variances between {doc_a['filename']} and {doc_b['filename']}."
-            )
+            if effective_language == "ar":
+                llm_summary = (
+                    f"تم رصد {diff_res['kpis']['critical_flags']} مخالفة حرجة، "
+                    f"{diff_res['kpis']['high_flags']} مخالفة مرتفعة، "
+                    f"{diff_res['kpis'].get('medium_flags', 0)} متوسطة، "
+                    f"و{diff_res['kpis']['info_flags']} ملاحظة معلوماتية بين {doc_a['filename']} و{doc_b['filename']}."
+                )
+            else:
+                llm_summary = (
+                    f"Detected {diff_res['kpis']['critical_flags']} critical, {diff_res['kpis']['high_flags']} high, "
+                    f"and {diff_res['kpis']['info_flags']} informational variances between {doc_a['filename']} and {doc_b['filename']}."
+                )
 
         audit_replay.append_audit_event(
             run_id=run_id,

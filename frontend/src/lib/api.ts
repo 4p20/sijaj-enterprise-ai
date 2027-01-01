@@ -699,7 +699,7 @@ export async function streamWarRoomRun(
 
 export interface RadarFlag {
   id: string;
-  severity: "CRITICAL" | "HIGH" | "INFO";
+  severity: "CRITICAL" | "HIGH" | "MEDIUM" | "INFO";
   flag_code: string;
   category: string;
   field: string;
@@ -744,12 +744,16 @@ export interface RadarCompareResponse {
   kpis: {
     critical_flags: number;
     high_flags: number;
+    medium_flags?: number;
     info_flags: number;
     total_variances: number;
     price_drift_sar: string;
+    price_drift_pre_vat?: string;
     price_drift_pct: string;
     currency: string;
     identity_status: "FRAUD_ALERT" | "VERIFIED_MATCH" | "NOT_PRESENT";
+    baseline_subtotal?: string;
+    target_subtotal?: string;
     baseline_total: string;
     target_total: string;
     preset: string;

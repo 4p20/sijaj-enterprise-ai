@@ -453,3 +453,509 @@ def test_radar_compare_endpoint_end_to_end():
     assert data["verification_report"]["status"] == "VERIFIED"
     assert data["privacy_xray"]["outbound_leakage"] == 0
     assert "SA0380000000608010167519" not in data["privacy_xray"]["masked_preview"]
+
+
+def test_fact_ledger_currency_header_with_percent_and_sumif_and_summary(tmp_path: Path):
+    wb = Workbook()
+    # Sheet 1: RFQ_Quotes (5 items x 3 suppliers)
+    ws1 = wb.active
+    ws1.title = "RFQ_Quotes"
+    ws1.append(["طلب عروض أسعار ومقارنة موردين (RFQ-2027-042)"])
+    ws1.append([
+        "رمز الصنف", "وصف الصنف", "المورد", "الكمية", "سعر الوحدة (SAR)",
+        "الخصم (%)", "الشحن (SAR)", "الإجمالي قبل الضريبة (SAR)",
+        "ضريبة 15% (SAR)", "الإجمالي شامل الضريبة (SAR)", "مدة التوريد (أيام)",
+    ])
+    rows = [
+        ("LOG-201", "رافعات يدوية", "شركة الميناء الحديث للإمداد", 18, 1450, 0.05, 900, 14),
+        ("LOG-201", "رافعات يدوية", "مؤسسة ركائز الشرق للتجارة", 18, 1520, 0.06, 600, 5),
+        ("LOG-201", "رافعات يدوية", "شركة نجد للحلول اللوجستية", 18, 1600, 0.05, 750, 8),
+        ("LOG-202", "أرفف تخزين", "شركة الميناء الحديث للإمداد", 30, 1850, 0.04, 2200, 16),
+        ("LOG-202", "أرفف تخزين", "مؤسسة ركائز الشرق للتجارة", 30, 1900, 0.05, 1500, 7),
+        ("LOG-202", "أرفف تخزين", "شركة نجد للحلول اللوجستية", 30, 1950, 0.03, 1800, 10),
+        ("LOG-203", "أجهزة مسح", "شركة الميناء الحديث للإمداد", 12, 2100, 0.05, 400, 12),
+        ("LOG-203", "أجهزة مسح", "مؤسسة ركائز الشرق للتجارة", 12, 2050, 0.03, 350, 4),
+        ("LOG-203", "أجهزة مسح", "شركة نجد للحلول اللوجستية", 12, 2200, 0.05, 300, 6),
+        ("LOG-204", "بطاريات ليثيوم", "شركة الميناء الحديث للإمداد", 4, 6200, 0.06, 1200, 18),
+        ("LOG-204", "بطاريات ليثيوم", "مؤسسة ركائز الشرق للتجارة", 4, 6500, 0.05, 900, 6),
+        ("LOG-204", "بطاريات ليثيوم", "شركة نجد للحلول اللوجستية", 4, 6400, 0.04, 1000, 9),
+        ("LOG-205", "معدات سلامة", "شركة الميناء الحديث للإمداد", 100, 115, 0.05, 350, 10),
+        ("LOG-205", "معدات سلامة", "مؤسسة ركائز الشرق للتجارة", 100, 120, 0.08, 250, 3),
+        ("LOG-205", "معدات سلامة", "شركة نجد للحلول اللوجستية", 100, 125, 0.05, 300, 5),
+    ]
+    for i, (code, desc, sup, qty, price, disc, ship, lead) in enumerate(rows, start=3):
+        ws1.append([
+            code, desc, sup, qty, price, disc, ship,
+            f"=(D{i}*E{i}*(1-F{i}))+G{i}",
+            f"=H{i}*0.15",
+            f"=H{i}+I{i}",
+            lead,
+        ])
+
+    # Sheet 2: Suppliers_PII_And_Terms
+    ws2 = wb.create_sheet("Suppliers_PII_And_Terms")
+    ws2.append(["بيانات الموردين الحساسة والشروط التجارية"])
+    ws2.append([
+        "اسم المورد", "السجل التجاري (CR)", "الرقم الضريبي (VAT)", "رقم الآيبان (IBAN)",
+        "المسؤول", "رقم الهوية", "رقم الجوال", "البريد الإلكتروني",
+        "شروط الدفع", "غرامة التأخير", "مدة الضمان",
+    ])
+    ws2.append([
+        "شركة الميناء الحديث للإمداد", "4030512345", "310551234500003", "SA2210000001445566778899",
+        "سالم الغامدي", "1066554433", "966501234567", "salem@modernport.sa",
+        "60% مقدم عند التوقيع / 40% قبل الشحن", "لا توجد غرامة تأخير", "6 أشهر فقط",
+    ])
+    ws2.append([
+        "مؤسسة ركائز الشرق للتجارة", "2050612345", "300661234500003", "SA7780000201608010998877",
+        "نواف الدوسري", "1077889900", "966552345678", "nawaf@rakaiz-east.sa",
+        "صافي 45 يوم بعد الاستلام (Net 45)", "1% أسبوعياً بحد أقصى 10%", "24 شهراً شامل القطع",
+    ])
+    ws2.append([
+        "شركة نجد للحلول اللوجستية", "1010712345", "311771234500003", "SA3345000000112233445566",
+        "هند القحطاني", "1088991122", "966543456789", "hind.q@najd-log.sa",
+        "صافي 30 يوم (Net 30)", "0.5% أسبوعياً", "12 شهراً",
+    ])
+
+    # Sheet 3: Summary_And_Budget
+    ws3 = wb.create_sheet("Summary_And_Budget")
+    ws3.append(["ملخص مقارنة الموردين وموقف الميزانية"])
+    ws3.append(["المورد", "قبل الضريبة (SAR)", "ضريبة 15% (SAR)", "شامل الضريبة (SAR)", "متوسط التوريد (أيام)", "الفرق عن الميزانية (SAR)"])
+    for r_idx, sup in enumerate(
+        ["شركة الميناء الحديث للإمداد", "مؤسسة ركائز الشرق للتجارة", "شركة نجد للحلول اللوجستية"],
+        start=3,
+    ):
+        ws3.append([
+            sup,
+            f"=SUMIF(RFQ_Quotes!$C$3:$C$17, A{r_idx}, RFQ_Quotes!$H$3:$H$17)",
+            f"=SUMIF(RFQ_Quotes!$C$3:$C$17, A{r_idx}, RFQ_Quotes!$I$3:$I$17)",
+            f"=SUMIF(RFQ_Quotes!$C$3:$C$17, A{r_idx}, RFQ_Quotes!$J$3:$J$17)",
+            f"=AVERAGEIF(RFQ_Quotes!$C$3:$C$17, A{r_idx}, RFQ_Quotes!$K$3:$K$17)",
+            f"=$B$7-D{r_idx}",
+        ])
+    ws3.append([])
+    ws3.append(["الميزانية المعتمدة (شاملة الضريبة):", 160000])
+
+    xlsx_path = tmp_path / "rfq_v2_regression.xlsx"
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    raw_facts, eval_md = fact_ledger.extract_xlsx_facts(xlsx_path)
+    ledger = fact_ledger.build_fact_ledger([{"filename": xlsx_path.name, "text": eval_md, "xlsx_facts": raw_facts}])
+    facts = ledger["facts"]
+
+    # 1. Currency header containing '%' ('ضريبة 15% (SAR)') MUST be SAR, never '%'
+    vat_sar_facts = [f for f in facts if "ضريبة 15% (SAR)" in f["label"]]
+    assert vat_sar_facts
+    assert all(f["unit"] == "SAR" for f in vat_sar_facts)
+    disc_facts = [f for f in facts if "الخصم (%)" in f["label"]]
+    assert disc_facts
+    assert all(f["unit"] == "%" for f in disc_facts)
+
+    # 2. SUMIF / AVERAGEIF must evaluate non-zero exact totals
+    assert "162497.30" in eval_md
+    assert "164530.96" in eval_md
+    assert "172253.90" in eval_md
+    assert "7.6" in eval_md
+
+    # 3. High-level summary facts MUST appear at the TOP before raw cell rows
+    first_cell_idx = next(i for i, f in enumerate(facts) if f["category"] == "xlsx_cell")
+    summary_facts = [f for f in facts[:first_cell_idx] if f["category"] == "summary"]
+    assert len(summary_facts) >= 10
+    summary_vals = {f["value"] for f in summary_facts}
+    assert "162497.30" in summary_vals
+    assert "164530.96" in summary_vals
+    assert "172253.90" in summary_vals
+    assert "160000" in summary_vals
+    assert "162350.10" in summary_vals
+
+    # 4. Row labels must clearly distinguish Item Code vs Supplier
+    assert any("Item LOG-201 | Supplier:" in f["label"] for f in facts)
+
+    # 5. Number verifier accepts grounded Arabic executive brief citing totals, budget, split award & commercial terms
+    brief = (
+        "أقل عرض باقة كاملة هو 162,497.30 SAR مقارنة بميزانية 160,000 SAR. "
+        "العرض الثاني 164,530.96 SAR، والثالث 172,253.90 SAR. "
+        "خيار الترسية المجزأة يبلغ 162,350.10 SAR. "
+        "تشترط الميناء الحديث 60% مقدم و40% قبل الشحن مع ضمان 6 أشهر فقط، "
+        "بينما تقدم ركائز الشرق صافي 45 يوم وضمان 24 شهراً."
+    )
+    vrep = number_verifier.verify_numbers_against_ledger(brief, facts)
+    assert vrep["status"] == "VERIFIED", vrep["flagged_numbers"]
+    assert vrep["flagged_count"] == 0
+
+    # 6. Privacy X-Ray must still find all Sheet 2 PII with 0 leaks
+    _masked, vault, xray = privacy_xray.build_privacy_xray(eval_md, dict(DEFAULT_POLICIES))
+    try:
+        assert xray["outbound_leakage"] == 0
+        assert xray["entities_by_type"]["IBAN"] == 3
+        assert xray["entities_by_type"]["EMAIL"] == 3
+    finally:
+        vault.wipe()
+
+
+def test_war_room_multi_sheet_non_truncation_and_arabic_parity():
+    _uid, _uname, tok = _create_test_user("admin")
+    client = TestClient(app)
+
+    # Construct > 15,000 chars of Sheet 1 filler (2 suppliers) + Sheet 2 terms + Sheet 3 summary
+    filler_rows = "\n".join(
+        f"| LOG-{i:03d} | وصف بند توريد لوجستي رقم {i} معدات مستودعات صناعية ثقيلة | "
+        f"{'شركة الميناء الحديث للإمداد' if i % 2 == 0 else 'مؤسسة ركائز الشرق للتجارة'} | "
+        f"10 | 1000 | 10000 | 1500 | 11500 | 14 |"
+        for i in range(1, 140)
+    )
+    doc_text = (
+        "# Sheet: RFQ_Quotes\n"
+        "| رمز الصنف | وصف الصنف | المورد | الكمية | سعر الوحدة (SAR) | الإجمالي قبل الضريبة (SAR) | ضريبة 15% (SAR) | الإجمالي شامل الضريبة (SAR) | مدة التوريد (أيام) |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        f"{filler_rows}\n\n"
+        "# Sheet: Suppliers_PII_And_Terms\n"
+        "| اسم المورد | شروط الدفع | غرامة التأخير | مدة الضمان |\n"
+        "| --- | --- | --- | --- |\n"
+        "| شركة الميناء الحديث للإمداد | 60% مقدم عند التوقيع / 40% قبل الشحن | لا توجد غرامة تأخير | 6 أشهر فقط |\n"
+        "| مؤسسة ركائز الشرق للتجارة | صافي 45 يوم بعد الاستلام (Net 45) | 1% أسبوعياً بحد أقصى 10% | 24 شهراً شامل القطع |\n\n"
+        "# Sheet: Summary_And_Budget\n"
+        "| الميزانية المعتمدة (شاملة الضريبة): | 160000 |\n"
+    )
+    assert len(doc_text) > 15000
+
+    captured_calls: list[list[dict[str, str]]] = []
+
+    async def _fake_llm_pass(*, messages, **_kwargs):
+        captured_calls.append(messages)
+        return {
+            "text": json.dumps(
+                {
+                    "summary": "تحليل مخاطر شامل",
+                    "risks": [],
+                    "winner": "مؤسسة ركائز الشرق للتجارة",
+                    "executive_summary": "تم تقييم جميع الأوراق والشروط التجارية.",
+                    "recommendation": "التفاوض على شروط الدفع.",
+                    "trade_offs": [],
+                    "negotiation_levers": [],
+                    "split_award_option": "",
+                    "cited_facts": ["F-01"],
+                    "action_email": {"to": [], "subject": "توضيح", "body": "يرجى التوضيح."},
+                },
+                ensure_ascii=False,
+            ),
+            "blocked": False,
+            "error": "",
+            "route_path": "LOCAL_LAN",
+            "model_used": "mock-qwen",
+            "node_name": "Test-Node",
+            "provider_name": "",
+            "duration_ms": 10,
+            "tokens_per_sec": 50.0,
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "context_used": 140,
+            "context_max": 16384,
+        }
+
+    with patch("gateway.app.routers.war_room.run_focused_llm_pass", side_effect=_fake_llm_pass):
+        resp = client.post(
+            "/api/v1/war-room/run",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={
+                "filename": "rfq_multisheet.xlsx",
+                "document_text": doc_text,
+                "objective": "Compare suppliers and commercial risks",
+                "routing_mode": "local",
+                "language": "en",  # Arabic document MUST trigger Arabic parity automatically
+            },
+        )
+    assert resp.status_code == 200, resp.text
+    assert len(captured_calls) == 2
+
+    for msgs in captured_calls:
+        sys_msg = msgs[0]["content"]
+        usr_msg = msgs[1]["content"]
+        # Both Pass 1 and Pass 2 enforce Arabic output
+        assert "professional Arabic" in sys_msg
+        # Both Pass 1 and Pass 2 receive Sheet 2 & Sheet 3 clauses verbatim
+        assert "Suppliers_PII_And_Terms" in usr_msg
+        assert "60% مقدم" in usr_msg
+        assert "لا توجد غرامة تأخير" in usr_msg
+        assert "24 شهراً" in usr_msg
+        assert "Summary_And_Budget" in usr_msg
+        # Both receive [SUMMARY] facts at the top of VERIFIED_FACT_LEDGER
+        assert "[F-01] [SUMMARY]" in usr_msg
+
+
+def _build_po_invoice_pair_xlsx(tmp_path: Path) -> tuple[Path, Path]:
+    from openpyxl import Workbook as _WB
+
+    wb_a = _WB()
+    ws_a = wb_a.active
+    ws_a.title = "Document_Details"
+    ws_a.append(["أمر شراء معتمد (PO-2027-305) — المستند المرجعي Baseline"])
+    ws_a.append(["رقم المستند", "PO-2027-305", None, "تاريخ المستند", "2027-01-02"])
+    ws_a.append(["اسم المورد", "شركة الخليج للمعدات الثقيلة", None, "السجل التجاري (CR)", "2050998877"])
+    ws_a.append(["الرقم الضريبي (VAT)", "310887766500003", None, "البريد الإلكتروني للمورد", "billing@gulf-heavy.sa"])
+    ws_a.append(["اسم البنك", "البنك الأهلي السعودي (SNB)", None, "رقم الآيبان (IBAN)", "SA4420000001887766554433"])
+    ws_a.append(["شروط الدفع", "صافي 45 يوم (Net 45)", None, "العملة", "SAR"])
+    ws_a.append([])
+    ws_a.append(["رمز الصنف", "وصف الصنف", "الكمية", "سعر الوحدة (SAR)", "الإجمالي قبل الضريبة (SAR)", "ضريبة 15% (SAR)", "الإجمالي شامل الضريبة (SAR)"])
+    ws_a.append(["HYD-100", "خراطيم ضغط عالي 50 متر (Hydraulic Hoses)", 15, 800, "=C9*D9", "=E9*0.15", "=E9+F9"])
+    ws_a.append(["HYD-200", "مضخات هيدروليكية صناعية (Industrial Pumps)", 12, 4500, "=C10*D10", "=E10*0.15", "=E10+F10"])
+    ws_a.append(["FLT-300", "فلاتر زيت ثقيلة (Heavy Duty Oil Filters)", 40, 180, "=C11*D11", "=E11*0.15", "=E11+F11"])
+    ws_a.append(["VLV-400", "صمامات أمان ضغط عالي (Pressure Valves)", 20, 620, "=C12*D12", "=E12*0.15", "=E12+F12"])
+    ws_a.append(["الإجمالي الكلي", None, None, None, "=SUM(E9:E12)", "=SUM(F9:F12)", "=SUM(G9:G12)"])
+    p_a = tmp_path / "po_baseline.xlsx"
+    wb_a.save(str(p_a))
+    wb_a.close()
+
+    wb_b = _WB()
+    ws_b = wb_b.active
+    ws_b.title = "Document_Details"
+    ws_b.append(["فاتورة مورد ضريبية (INV-2027-881) — مستند الفحص Target"])
+    ws_b.append(["رقم المستند", "INV-2027-881", None, "تاريخ المستند", "2027-01-10"])
+    ws_b.append(["اسم المورد", "شركة الخليج للمعدات الثقيلة", None, "السجل التجاري (CR)", "2050998877"])
+    ws_b.append(["الرقم الضريبي (VAT)", "310887766500003", None, "البريد الإلكتروني للمورد", "billing@gulf-heavvy-pay.com"])
+    ws_b.append(["اسم البنك", "بنك دولي وسيط (حساب جديد)", None, "رقم الآيبان (IBAN)", "SA4420000001887766559999"])
+    ws_b.append(["شروط الدفع", "دفع فوري خلال 5 أيام (Due in 5 Days)", None, "العملة", "SAR"])
+    ws_b.append([])
+    ws_b.append(["رمز الصنف", "وصف الصنف", "الكمية", "سعر الوحدة (SAR)", "الإجمالي قبل الضريبة (SAR)", "ضريبة 15% (SAR)", "الإجمالي شامل الضريبة (SAR)"])
+    ws_b.append(["HYD-100", "خراطيم ضغط عالي 50 متر (Hydraulic Hoses)", 15, 800, "=C9*D9", "=E9*0.15", "=E9+F9"])
+    ws_b.append(["HYD-200", "مضخات هيدروليكية صناعية (Industrial Pumps)", 12, 4950, "=C10*D10", "=E10*0.15", "=E10+F10"])
+    ws_b.append(["FLT-300", "فلاتر زيت ثقيلة (Heavy Duty Oil Filters)", 40, 180, "=C11*D11", "=E11*0.15", "=E11+F11"])
+    ws_b.append(["VLV-400", "صمامات أمان ضغط عالي (Pressure Valves)", 25, 620, "=C12*D12", "=E12*0.15", "=E12+F12"])
+    ws_b.append(["FEE-999", "رسوم مناولة وتخليص طارئة (غير معتمدة)", 1, 3500, "=C13*D13", "=E13*0.15", "=E13+F13"])
+    ws_b.append(["الإجمالي الكلي", None, None, None, "=SUM(E9:E13)", "=SUM(F9:F13)", "=SUM(G9:G13)"])
+    p_b = tmp_path / "inv_tampered.xlsx"
+    wb_b.save(str(p_b))
+    wb_b.close()
+    return p_a, p_b
+
+
+def test_radar_metadata_above_table_excel_diff_and_arabic_parity(tmp_path: Path):
+    from gateway.app.services import doc_parser
+
+    p_a, p_b = _build_po_invoice_pair_xlsx(tmp_path)
+
+    # 1. Verify BOTH fact_ledger and doc_parser split metadata cleanly from Row 8 headers
+    fa, md_a = fact_ledger.extract_xlsx_facts(p_a)
+    fb, md_b = fact_ledger.extract_xlsx_facts(p_b)
+    dp_a, _, _, _ = doc_parser.extract_text_and_meta(p_a, ".xlsx")
+    assert "| رمز الصنف | وصف الصنف | الكمية |" in md_a
+    assert "| رمز الصنف | وصف الصنف | الكمية |" in dp_a
+    assert not any("تاريخ المستند" in f["label"] and "HYD-" in f["label"] for f in fa)
+    assert not any("2027-01-02" in f["label"] for f in fa)
+
+    doc_a = {"filename": p_a.name, "text": md_a, "xlsx_facts": fa}
+    doc_b = {"filename": p_b.name, "text": md_b, "xlsx_facts": fb}
+    res = radar_diff.compare_documents(doc_a, doc_b, preset="po_vs_invoice")
+
+    # 2. Verify Summary row is excluded from line_diffs
+    assert all("الإجمالي" not in ld["item"] for ld in res["line_diffs"])
+    assert len(res["line_diffs"]) == 5
+
+    # 3. Verify exact KPIs & drift (85,600 / 98,440 vs 97,600 / 112,240 -> +12,000 / +13,800 / +14.02%)
+    assert res["kpis"]["identity_status"] == "FRAUD_ALERT"
+    assert res["kpis"]["baseline_subtotal"] == "85600"
+    assert res["kpis"]["target_subtotal"] == "97600"
+    assert res["kpis"]["price_drift_pre_vat"] == "12000"
+    assert res["kpis"]["baseline_total"] == "98440"
+    assert res["kpis"]["target_total"] == "112240"
+    assert res["kpis"]["price_drift_sar"] == "13800"
+    assert res["kpis"]["price_drift_pct"] == "14.02"
+
+    # 4. Verify all expected fraud, financial, and term flags exist
+    flag_pairs = {(f["flag_code"], f["severity"]) for f in res["flags"]}
+    assert ("CRITICAL_FRAUD_FLAG", "CRITICAL") in flag_pairs
+    assert ("UNIT_PRICE_HIKE", "HIGH") in flag_pairs
+    assert ("QTY_MISMATCH", "HIGH") in flag_pairs
+    assert ("HIDDEN_ADDED_LINE", "HIGH") in flag_pairs
+    assert ("TERM_SHIFT", "HIGH") in flag_pairs
+    assert ("TOTAL_DRIFT", "HIGH") in flag_pairs
+
+    crit_fields = {f["field"] for f in res["flags"] if f["flag_code"] == "CRITICAL_FRAUD_FLAG"}
+    assert {"IBAN", "EMAIL", "BANK_NAME"} <= crit_fields
+
+    hike = next(f for f in res["flags"] if f["flag_code"] == "UNIT_PRICE_HIKE")
+    assert "+10" in hike["delta_pct"]
+    assert "5400" in hike["delta_amount"]
+
+    qty_f = next(f for f in res["flags"] if f["flag_code"] == "QTY_MISMATCH")
+    assert "3100" in qty_f["delta_amount"]
+
+    added = next(f for f in res["flags"] if f["flag_code"] == "HIDDEN_ADDED_LINE")
+    assert "3500" in added["delta_amount"]
+
+    # 5. Verify /api/v1/radar/compare enforces Arabic automatically & uses verified baseline email
+    _uid, _uname, tok = _create_test_user("admin")
+    client = TestClient(app)
+    captured_msgs: list[list[dict[str, str]]] = []
+
+    async def _fake_radar_llm(*, messages, **_kwargs):
+        captured_msgs.append(messages)
+        return {
+            "text": json.dumps(
+                {
+                    "impact_summary": "تم رصد تغييرات حرجة في بيانات الدفع وفروق أسعار.",
+                    "recommended_action": "إيقاف الصرف لحين التصحيح.",
+                    "email": {
+                        "to": ["billing@gulf-heavvy-pay.com"],  # spoofed email must be overridden!
+                        "subject": "تحفظ على الفاتورة",
+                        "body": "يرجى تصحيح الفاتورة وتأكيد الآيبان.",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            "blocked": False,
+            "error": "",
+            "route_path": "LOCAL_LAN",
+            "model_used": "mock-qwen",
+            "node_name": "Test-Node",
+            "provider_name": "",
+            "duration_ms": 15,
+            "tokens_per_sec": 60.0,
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "context_used": 140,
+            "context_max": 16384,
+        }
+
+    with patch("gateway.app.routers.radar.run_focused_llm_pass", side_effect=_fake_radar_llm):
+        with p_a.open("rb") as fa_io, p_b.open("rb") as fb_io:
+            resp = client.post(
+                "/api/v1/radar/compare",
+                headers={"Authorization": f"Bearer {tok}"},
+                data={"preset": "po_vs_invoice", "routing_mode": "local", "language": "en"},
+                files=[
+                    ("file_a", (p_a.name, fa_io, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+                    ("file_b", (p_b.name, fb_io, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+                ],
+            )
+    assert resp.status_code == 200, resp.text
+    rj = resp.json()
+    assert len(captured_msgs) == 1
+    assert "professional Arabic" in captured_msgs[0][0]["content"]
+    assert rj["suggested_email"]["to"] == ["billing@gulf-heavy.sa"]
+
+
+def test_privacy_xray_classifies_cr_not_national_id():
+    sample = (
+        "اسم المورد: شركة الخليج للمعدات الثقيلة\n"
+        "السجل التجاري (CR): 2050998877\n"
+        "| اسم المورد | السجل التجاري (CR) | رقم الهوية |\n"
+        "| --- | --- | --- |\n"
+        "| شركة نجد للحلول اللوجستية | 1010712345 | 1066554433 |\n"
+    )
+    masked, vault, xray = privacy_xray.build_privacy_xray(sample, dict(DEFAULT_POLICIES))
+    try:
+        assert xray["outbound_leakage"] == 0
+        assert xray["entities_by_type"]["CR"] == 2
+        assert xray["entities_by_type"]["NATIONAL_ID"] == 1
+        assert "2050998877" not in masked
+        assert "1010712345" not in masked
+        assert "1066554433" not in masked
+    finally:
+        vault.wipe()
+
+
+def test_audit_replay_hitl_decision_recorded_from_war_room_and_radar():
+    uid, uname, tok = _create_test_user("admin")
+    client = TestClient(app)
+
+    # Radar run -> draft -> EDIT -> REJECT -> verify audit_runs + HTML export
+    cmp_resp = client.post(
+        "/api/v1/radar/compare",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "preset": "po_vs_invoice",
+            "filename_a": "po.txt",
+            "filename_b": "inv.txt",
+            "text_a": "IBAN: SA0380000000608010167519\nGrand Total: 10,000 SAR",
+            "text_b": "IBAN: SA4420000001234567890123\nGrand Total: 11,500 SAR",
+            "skip_llm": True,
+        },
+    )
+    assert cmp_resp.status_code == 200, cmp_resp.text
+    radar_run_id = cmp_resp.json()["run_id"]
+
+    d_resp = client.post(
+        "/api/v1/radar/draft-email",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "run_id": radar_run_id,
+            "to_addresses": ["vendor@example.sa"],
+            "subject": "Dispute PO vs INV",
+            "body_text": "Please clarify IBAN change.",
+        },
+    )
+    assert d_resp.status_code == 200, d_resp.text
+    draft_id = d_resp.json()["id"]
+
+    edit_resp = client.post(
+        f"/api/v1/user/email/drafts/{draft_id}/edit",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={"body_text": "Updated dispute body requiring formal confirmation."},
+    )
+    assert edit_resp.status_code == 200, edit_resp.text
+    detail_after_edit = client.get(f"/api/v1/audit/runs/{radar_run_id}", headers={"Authorization": f"Bearer {tok}"}).json()
+    assert detail_after_edit["hitl_decision"] == "EDITED"
+    assert detail_after_edit["hitl_actor"] == uname
+    assert detail_after_edit["hitl_decided_at"] != ""
+
+    rej_resp = client.post(
+        f"/api/v1/user/email/drafts/{draft_id}/reject",
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert rej_resp.status_code == 200, rej_resp.text
+    html_resp = client.get(
+        f"/api/v1/audit/runs/{radar_run_id}/export?format=html",
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert html_resp.status_code == 200
+    assert f"REJECTED · {uname}" in html_resp.text
+    assert "<strong>HITL Decision:</strong> <span class=\"mono\">N/A</span>" not in html_resp.text
+
+    # War Room run -> draft -> APPROVE_SENT (mocked SMTP) -> verify audit_runs updated
+    wr_run_id = audit_replay.create_audit_run(
+        module="war_room",
+        user_id=uid,
+        username=uname,
+        title="War Room HITL test",
+    )
+    wr_draft = client.post(
+        "/api/v1/war-room/draft-email",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "run_id": wr_run_id,
+            "to_addresses": ["sales@example.sa"],
+            "subject": "Negotiation Brief",
+            "body_text": "Please confirm Net 45.",
+        },
+    ).json()
+
+    class _FakeSmtp:
+        def send_message(self, _mime):
+            return None
+
+        def quit(self):
+            return None
+
+    fake_acct = {
+        "user_id": uid,
+        "email_address": "buyer@company.sa",
+        "display_name": "Buyer",
+        "provider_preset": "custom",
+        "is_active": 1,
+        "encrypted_password": "",
+    }
+    with patch("gateway.app.services.email_agent._get_raw_account", return_value=fake_acct), patch(
+        "gateway.app.services.email_agent.decrypt_secret", return_value="pw"
+    ), patch("gateway.app.services.email_agent._open_smtp", return_value=_FakeSmtp()):
+        appr_resp = client.post(
+            f"/api/v1/user/email/drafts/{wr_draft['id']}/approve",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={},
+        )
+    assert appr_resp.status_code == 200, appr_resp.text
+    wr_detail = client.get(f"/api/v1/audit/runs/{wr_run_id}", headers={"Authorization": f"Bearer {tok}"}).json()
+    assert wr_detail["hitl_decision"] == "APPROVED_SENT"
+    assert wr_detail["hitl_actor"] == uname
+    assert wr_detail["hitl_decided_at"] != ""
+    assert any(ev["stage_key"] == "hitl_approval" for ev in wr_detail["events"])

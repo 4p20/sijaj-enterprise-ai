@@ -221,6 +221,8 @@ export const AuditReplayView: React.FC = () => {
                     {detail.hitl_decision && (
                       <span className={`px-2 py-0.5 rounded border font-mono text-[10px] ${badgeStyle(detail.hitl_decision)}`}>
                         HITL: {detail.hitl_decision}
+                        {detail.hitl_actor ? ` · ${detail.hitl_actor}` : ""}
+                        {detail.hitl_decided_at ? ` · ${detail.hitl_decided_at.slice(0, 19)}` : ""}
                       </span>
                     )}
                     {detail.has_encrypted_local_preview && (

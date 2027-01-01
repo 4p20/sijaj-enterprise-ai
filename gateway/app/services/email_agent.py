@@ -1146,6 +1146,65 @@ def approve_and_send_draft(
     return _draft_row_to_dict(updated_row)
 
 
+def edit_draft(
+    user_id: str,
+    username: str,
+    draft_id: str,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Save edits to a pending HITL draft and immediately record EDITED in Audit Replay."""
+    overrides = overrides or {}
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM email_drafts WHERE id = ?", (draft_id,)).fetchone()
+        if not row or row["user_id"] != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Email draft not found.")
+        if row["status"] != "pending_approval":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot edit draft with status '{row['status']}'.",
+            )
+        to_list = overrides.get("to_addresses")
+        if to_list is None:
+            to_list = json.loads(row["to_addresses"] or "[]")
+        cc_list = overrides.get("cc_addresses")
+        if cc_list is None:
+            cc_list = json.loads(row["cc_addresses"] or "[]")
+        to_list = [str(a).strip() for a in to_list if str(a).strip()]
+        cc_list = [str(a).strip() for a in cc_list if str(a).strip()]
+        subject = str(overrides.get("subject") if overrides.get("subject") is not None else row["subject"]).strip()
+        body_text = str(overrides.get("body_text") if overrides.get("body_text") is not None else row["body_text"])
+        conn.execute(
+            """
+            UPDATE email_drafts
+            SET to_addresses = ?, cc_addresses = ?, subject = ?, body_text = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (
+                json.dumps(to_list, ensure_ascii=False),
+                json.dumps(cc_list, ensure_ascii=False),
+                subject,
+                body_text,
+                draft_id,
+                user_id,
+            ),
+        )
+        updated = conn.execute("SELECT * FROM email_drafts WHERE id = ?", (draft_id,)).fetchone()
+    try:
+        from gateway.app.services import audit_replay
+
+        audit_replay.record_hitl_decision(
+            draft_id=draft_id,
+            decision="EDITED",
+            actor=username or user_id,
+            user_id=user_id,
+            edited=True,
+            subject_hint=subject,
+        )
+    except Exception:
+        pass
+    return _draft_row_to_dict(updated)
+
+
 def reject_draft(user_id: str, draft_id: str, actor: str = "") -> dict[str, Any]:
     with db_session() as conn:
         row = conn.execute("SELECT * FROM email_drafts WHERE id = ?", (draft_id,)).fetchone()

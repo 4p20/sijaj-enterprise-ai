@@ -598,6 +598,49 @@ def _extract_docx(path: Path) -> str:
     return "\n\n".join(parts)
 
 
+_XLSX_HEADER_TOKEN_RE = re.compile(
+    r"(?:رمز\s*الصنف|كود\s*الصنف|رقم\s*الصنف|وصف\s*الصنف|اسم\s*الصنف|الوصف|الصنف|البند|البيان|"
+    r"الكمية|كمية|عدد|الوحدات|سعر\s*الوحدة|السعر|الخصم|الشحن|"
+    r"الإجمالي|الاجمالي|المجموع|ضريبة|الضريبة|مدة\s*التوريد|متوسط\s*التوريد|مدة\s*التسليم|"
+    r"المورد|اسم\s*المورد|شروط\s*الدفع|غرامة|الضمان|السجل\s*التجاري|الرقم\s*الضريبي|الآيبان|الايبان|البريد|"
+    r"\bsku\b|item\s*code|\bitem\b|description|\bdesc\b|\bqty\b|quantity|unit\s*price|\bprice\b|"
+    r"discount|shipping|subtotal|sub[\s\-]?total|\btotal\b|\bvat\b|\btax\b|amount|"
+    r"lead\s*time|supplier|vendor|payment\s*terms|penalty|warranty|\biban\b|email)",
+    re.IGNORECASE,
+)
+_XLSX_META_VALUE_RE = re.compile(
+    r"(?:^\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?$|^SA\d{2}[A-Z0-9]{20}$|@|"
+    r"^(?:PO|INV|RFQ|QT|SO|GRN|CN|DN)[\-/]\d|^\d{10}$|^\d{15}$|^(?:SAR|USD|EUR|AED|GBP|QAR|KWD)$)",
+    re.IGNORECASE,
+)
+
+
+def _find_xlsx_table_header_idx(rows: list[list[str]]) -> int:
+    """Return 0-based index of the true tabular header row, skipping title/metadata rows."""
+    best_idx = -1
+    best_score: tuple[int, float, int] = (-1000, -1.0, 0)
+    for idx, row in enumerate(rows[:25]):
+        non_empty = [(c, v.strip()) for c, v in enumerate(row) if v and v.strip()]
+        if len(non_empty) < 2:
+            continue
+        header_hits = 0
+        data_hits = 0
+        for _c, sv in non_empty:
+            if _XLSX_META_VALUE_RE.search(sv) or _cell_looks_numeric(sv):
+                data_hits += 1
+            elif _XLSX_HEADER_TOKEN_RE.search(sv):
+                header_hits += 1
+        if header_hits >= 2:
+            cols = [c for c, _ in non_empty]
+            has_gap = any(cols[i + 1] - cols[i] > 1 for i in range(len(cols) - 1))
+            gap_pen = 2 if (has_gap and data_hits >= 1) else 0
+            cand = (header_hits - 2 * data_hits - gap_pen, header_hits / len(non_empty), header_hits)
+            if cand > best_score:
+                best_score = cand
+                best_idx = idx
+    return best_idx if (best_idx >= 0 and best_score[0] >= 1) else -1
+
+
 def _extract_xlsx(path: Path) -> str:
     from openpyxl import load_workbook
 
@@ -606,14 +649,48 @@ def _extract_xlsx(path: Path) -> str:
     try:
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
-            buf = io.StringIO()
-            writer = csv.writer(buf)
-            row_count = 0
+            rows: list[list[str]] = []
             for row in ws.iter_rows(values_only=True):
                 if any(v is not None and str(v).strip() != "" for v in row):
-                    writer.writerow(["" if v is None else str(v) for v in row])
-                    row_count += 1
-            if row_count > 0:
+                    rows.append(["" if v is None else str(v).strip() for v in row])
+            if not rows:
+                continue
+            hdr_idx = _find_xlsx_table_header_idx(rows)
+            if hdr_idx > 0:
+                meta_lines: list[str] = []
+                for mr in rows[:hdr_idx]:
+                    ne = [(c, v) for c, v in enumerate(mr) if v]
+                    if len(ne) == 1:
+                        meta_lines.append(ne[0][1])
+                    else:
+                        j = 0
+                        while j < len(ne):
+                            c_k, v_k = ne[j]
+                            if j + 1 < len(ne) and ne[j + 1][0] == c_k + 1:
+                                meta_lines.append(f"{v_k.rstrip(':：').strip()}: {ne[j + 1][1]}")
+                                j += 2
+                            else:
+                                meta_lines.append(v_k)
+                                j += 1
+                table_rows = rows[hdr_idx:]
+                width = max(len(r) for r in table_rows)
+                padded = [r + [""] * (width - len(r)) for r in table_rows]
+                md_lines = [
+                    "| " + " | ".join(padded[0]) + " |",
+                    "| " + " | ".join(["---"] * width) + " |",
+                ]
+                for r in padded[1:]:
+                    md_lines.append("| " + " | ".join(r) + " |")
+                parts = [f"# Sheet: {sheet_name}"]
+                if meta_lines:
+                    parts.append("\n".join(meta_lines))
+                parts.append("\n".join(md_lines))
+                sheets_text.append("\n\n".join(parts))
+            else:
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                for r in rows:
+                    writer.writerow(r)
                 sheets_text.append(f"# Sheet: {sheet_name}\n{buf.getvalue().strip()}")
     finally:
         wb.close()

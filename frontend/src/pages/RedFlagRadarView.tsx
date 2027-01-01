@@ -23,6 +23,8 @@ const sevBadge = (sev: string): string => {
       return "text-[#EF4444] border-[#EF4444]/30 bg-[rgba(239,68,68,0.10)]";
     case "HIGH":
       return "text-[#F59E0B] border-[#F59E0B]/30 bg-[rgba(245,158,11,0.10)]";
+    case "MEDIUM":
+      return "text-[#38BDF8] border-[#38BDF8]/30 bg-[rgba(56,189,248,0.10)]";
     case "MATCH":
     case "VERIFIED":
       return "text-[#10B981] border-[#10B981]/30 bg-[rgba(16,185,129,0.10)]";
@@ -38,7 +40,7 @@ export const RedFlagRadarView: React.FC = () => {
   const [fileB, setFileB] = useState<File | null>(null);
   const [routingMode, setRoutingMode] = useState<"local" | "cloud">("local");
   const [running, setRunning] = useState(false);
-  const [sevFilter, setSevFilter] = useState<"ALL" | "CRITICAL" | "HIGH" | "INFO">("ALL");
+  const [sevFilter, setSevFilter] = useState<"ALL" | "CRITICAL" | "HIGH" | "MEDIUM" | "INFO">("ALL");
   const [result, setResult] = useState<RadarCompareResponse | null>(null);
   const [draft, setDraft] = useState<EmailDraftItem | null>(null);
   const [drafting, setDrafting] = useState(false);
@@ -279,7 +281,13 @@ export const RedFlagRadarView: React.FC = () => {
                   <div className="text-xl font-semibold mt-1 text-txtprimary">
                     {result.kpis.price_drift_sar} <span className="text-xs text-txtmuted">{result.kpis.currency}</span>
                   </div>
-                  <div className="text-[11px] text-txtsecondary">{result.kpis.price_drift_pct}%</div>
+                  <div className="text-[11px] text-txtsecondary">
+                    {result.kpis.price_drift_pct}%
+                    {result.kpis.price_drift_pre_vat &&
+                    result.kpis.price_drift_pre_vat !== result.kpis.price_drift_sar
+                      ? ` · ${result.kpis.price_drift_pre_vat} ${result.kpis.currency} pre-VAT`
+                      : ""}
+                  </div>
                 </div>
                 <div className="p-3.5 rounded-lg border border-subtle bg-surface">
                   <div className="text-[10px] uppercase text-txtmuted font-sans">{t("radarKpiIdentity")}</div>
@@ -352,7 +360,7 @@ export const RedFlagRadarView: React.FC = () => {
                     Detected Anomalies & Term Shifts ({filteredFlags.length})
                   </span>
                   <div className="inline-flex rounded-md border border-subtle bg-inputbg p-0.5 text-[10px] font-mono">
-                    {(["ALL", "CRITICAL", "HIGH", "INFO"] as const).map((sv) => (
+                    {(["ALL", "CRITICAL", "HIGH", "MEDIUM", "INFO"] as const).map((sv) => (
                       <button
                         key={sv}
                         type="button"

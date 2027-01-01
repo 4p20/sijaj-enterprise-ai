@@ -211,6 +211,16 @@ def approve_draft(
     return email_agent.approve_and_send_draft(user["id"], user["username"], draft_id, overrides=overrides)
 
 
+@router.post("/drafts/{draft_id}/edit")
+def edit_draft(
+    draft_id: str,
+    payload: ApproveDraftPayload | None = None,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    overrides = payload.model_dump(exclude_none=True) if payload else {}
+    return email_agent.edit_draft(user["id"], user["username"], draft_id, overrides=overrides)
+
+
 @router.post("/drafts/{draft_id}/reject")
 def reject_draft(
     draft_id: str,

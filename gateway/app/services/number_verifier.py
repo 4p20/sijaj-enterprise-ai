@@ -34,7 +34,7 @@ _NUMBER_CANDIDATE_RE = re.compile(
     r"(?P<pre>SAR|USD|EUR|GBP|AED|QAR|KWD|ر\.س|\$|€|£)?[ \t]*"
     r"(?P<sign>[+\-−])?"
     r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    r"[ \t]*(?P<post>%|SAR|USD|EUR|GBP|AED|QAR|KWD|ر\.س|ريال(?:\s+سعودي)?|دولار|يورو|days?|weeks?|أيام|ايام|يوم|units?|وحدات|وحدة)?",
+    r"[ \t]*(?P<post>%|SAR|USD|EUR|GBP|AED|QAR|KWD|ر\.س|ريال(?:\s+سعودي)?|دولار|يورو|days?|weeks?|months?|أيام|ايام|يوم|أشهر|اشهر|شهراً|شهرا|شهر|units?|وحدات|وحدة)?",
     re.IGNORECASE,
 )
 
@@ -69,8 +69,16 @@ def _build_derived_pool(base_nums: list[tuple[Decimal, str, dict[str, Any]]]) ->
         if val not in seen_vals and fact.get("category") != "identity":
             seen_vals.add(val)
             unique_items.append((val, lbl, fact))
-    # Prefer derived_total/domain_calc/metric first
-    priority = {"derived_total": 0, "domain_calc": 1, "metric": 2, "table_cell": 3, "xlsx_cell": 4}
+    # Prefer high-level summaries & commercial terms first
+    priority = {
+        "summary": 0,
+        "commercial_term": 1,
+        "derived_total": 2,
+        "domain_calc": 2,
+        "metric": 3,
+        "table_cell": 4,
+        "xlsx_cell": 5,
+    }
     unique_items.sort(key=lambda item: priority.get(str(item[2].get("category")), 5))
     pair_items = unique_items[:28]
 

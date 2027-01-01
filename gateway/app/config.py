@@ -52,7 +52,7 @@ UPLOADS_TMP_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH: Path = Path(os.environ.get("SIYAJ_DB_PATH", str(DATA_DIR / "sijaj.db")))
 
 APP_NAME: str = "SIYAJ"
-APP_VERSION: str = "2.0.0"
+APP_VERSION: str = "2.0.1"
 HOST: str = os.environ.get("SIYAJ_HOST", "0.0.0.0")
 PORT: int = int(os.environ.get("PORT", os.environ.get("SIYAJ_PORT", "7700")))
 JWT_ALGORITHM: str = "HS256"
