@@ -875,6 +875,50 @@ CREATE TABLE IF NOT EXISTS tracked_email_threads (
 CREATE INDEX IF NOT EXISTS idx_email_drafts_user ON email_drafts(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_email_drafts_status ON email_drafts(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_tracked_email_user ON tracked_email_threads(user_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_runs (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE,
+    module TEXT NOT NULL CHECK(module IN ('war_room', 'radar', 'email_hitl', 'chat')),
+    user_id TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL,
+    routing_mode TEXT NOT NULL DEFAULT 'local',
+    route_path TEXT NOT NULL DEFAULT 'LOCAL_LAN',
+    model_used TEXT NOT NULL DEFAULT '',
+    privacy_summary_json TEXT NOT NULL DEFAULT '{}',
+    masked_payload_snapshot TEXT NOT NULL DEFAULT '',
+    local_preview_encrypted TEXT NOT NULL DEFAULT '',
+    verified_facts_json TEXT NOT NULL DEFAULT '[]',
+    verification_status TEXT NOT NULL DEFAULT 'PENDING',
+    verification_report_json TEXT NOT NULL DEFAULT '{}',
+    telemetry_json TEXT NOT NULL DEFAULT '{}',
+    result_summary_json TEXT NOT NULL DEFAULT '{}',
+    hitl_draft_id TEXT DEFAULT '',
+    hitl_decision TEXT DEFAULT '',
+    hitl_actor TEXT DEFAULT '',
+    hitl_decided_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    step_order INTEGER NOT NULL DEFAULT 0,
+    stage_key TEXT NOT NULL,
+    stage_title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ok',
+    timestamp TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    encrypted_local_json TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY(run_id) REFERENCES audit_runs(run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_runs_ts ON audit_runs(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_runs_user ON audit_runs(user_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_runs_module ON audit_runs(module, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_run ON audit_events(run_id, step_order ASC);
 """
 
 

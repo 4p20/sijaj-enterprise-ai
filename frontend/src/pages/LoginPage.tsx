@@ -5,7 +5,7 @@ import { useApp } from "../store/appStore";
 import { SiyajLogo } from "../components/ui/SiyajLogo";
 
 export const LoginPage: React.FC = () => {
-  const { t, lang, toggleLang, onAuthSuccess } = useApp();
+  const { t, lang, toggleLang, onAuthSuccess, setupStatus } = useApp();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -29,7 +29,7 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-canvas flex flex-col items-center justify-center p-4">
+    <div className="min-h-screen bg-canvas flex flex-col items-center justify-center p-4 gap-3">
       <div className="w-full max-w-sm bg-surface border border-subtle rounded-lg p-6 space-y-6">
         <div className="flex items-center justify-between">
           <SiyajLogo size={28} label={t("brand")} />
@@ -86,6 +86,9 @@ export const LoginPage: React.FC = () => {
             <span>{submitting ? t("signingIn") : t("signIn")}</span>
           </button>
         </form>
+      </div>
+      <div className="text-[10px] font-mono tabular-nums text-txtmuted">
+        SIYAJ v{setupStatus?.version || "2.0.0"} · Zero-Trust Enterprise AI
       </div>
     </div>
   );

@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Download, Plus, Trash2, UserCheck, Users } from "lucide-react";
+import { Download, History, Plus, Trash2, UserCheck, Users } from "lucide-react";
 import { apiRequest, AuditLogRow, getStoredToken, UserPublic } from "../../lib/api";
 import { useApp } from "../../store/appStore";
 import { formatRelativeTime, routeSignalStyle } from "../../lib/utils";
 
 export const AdminAuditLogs: React.FC = () => {
-  const { t, notify } = useApp();
+  const { setMode, t, notify } = useApp();
   const [tab, setTab] = useState<"audit" | "users">("audit");
   const [logs, setLogs] = useState<AuditLogRow[]>([]);
   const [users, setUsers] = useState<UserPublic[]>([]);
@@ -102,7 +102,15 @@ export const AdminAuditLogs: React.FC = () => {
           <p className="text-xs text-txtsecondary">{t("auditDesc")}</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setMode("audit_replay")}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md border border-subtle bg-surface text-txtprimary hover:border-strong"
+          >
+            <History size={12} strokeWidth={1.5} />
+            <span>{t("openAuditReplay")}</span>
+          </button>
           <div className="inline-flex rounded-md border border-subtle bg-surface p-0.5 text-xs">
             <button
               type="button"

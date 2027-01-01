@@ -1122,10 +1122,31 @@ def approve_and_send_draft(
         status="ok",
         detail_safe=f"draft_id={draft_id} | transport={account.get('provider_preset')} | recipients={len(to_list)} | domains={','.join(recipient_domains)}",
     )
+    try:
+        from gateway.app.services import audit_replay
+
+        orig_to = json.loads(draft.get("to_addresses") or "[]")
+        orig_cc = json.loads(draft.get("cc_addresses") or "[]")
+        was_edited = (
+            to_list != orig_to
+            or cc_list != orig_cc
+            or subject != str(draft.get("subject") or "").strip()
+            or body_text != str(draft.get("body_text") or "")
+        )
+        audit_replay.record_hitl_decision(
+            draft_id=draft_id,
+            decision="EDITED" if was_edited else "APPROVED_SENT",
+            actor=username,
+            user_id=user_id,
+            edited=was_edited,
+            subject_hint=subject,
+        )
+    except Exception:
+        pass
     return _draft_row_to_dict(updated_row)
 
 
-def reject_draft(user_id: str, draft_id: str) -> dict[str, Any]:
+def reject_draft(user_id: str, draft_id: str, actor: str = "") -> dict[str, Any]:
     with db_session() as conn:
         row = conn.execute("SELECT * FROM email_drafts WHERE id = ?", (draft_id,)).fetchone()
         if not row or row["user_id"] != user_id:
@@ -1140,6 +1161,19 @@ def reject_draft(user_id: str, draft_id: str) -> dict[str, Any]:
             (draft_id, user_id),
         )
         updated = conn.execute("SELECT * FROM email_drafts WHERE id = ?", (draft_id,)).fetchone()
+    try:
+        from gateway.app.services import audit_replay
+
+        audit_replay.record_hitl_decision(
+            draft_id=draft_id,
+            decision="REJECTED",
+            actor=actor or user_id,
+            user_id=user_id,
+            edited=False,
+            subject_hint=str(row["subject"] or ""),
+        )
+    except Exception:
+        pass
     return _draft_row_to_dict(updated)
 
 

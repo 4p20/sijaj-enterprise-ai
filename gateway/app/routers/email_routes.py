@@ -216,4 +216,4 @@ def reject_draft(
     draft_id: str,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    return email_agent.reject_draft(user["id"], draft_id)
+    return email_agent.reject_draft(user["id"], draft_id, actor=user["username"])

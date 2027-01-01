@@ -9,6 +9,9 @@ import { EmployeeChat } from "./pages/EmployeeChat";
 import { LocalModelsPage } from "./pages/LocalModelsPage";
 import { ConnectDevicesPage } from "./pages/ConnectDevicesPage";
 import { EmailHubPage } from "./pages/EmailHubPage";
+import { WarRoomView } from "./pages/WarRoomView";
+import { RedFlagRadarView } from "./pages/RedFlagRadarView";
+import { AuditReplayView } from "./pages/AuditReplayView";
 import { AdminLayout } from "./components/layout/AdminLayout";
 import { SiyajLogo } from "./components/ui/SiyajLogo";
 
@@ -36,6 +39,12 @@ const AppShell: React.FC = () => {
     <>
       {mode === "admin" && user.role === "admin" ? (
         <AdminLayout />
+      ) : mode === "war_room" ? (
+        <WarRoomView />
+      ) : mode === "radar" ? (
+        <RedFlagRadarView />
+      ) : mode === "audit_replay" ? (
+        <AuditReplayView />
       ) : mode === "models" ? (
         <LocalModelsPage />
       ) : mode === "connect" ? (

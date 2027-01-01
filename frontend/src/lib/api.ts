@@ -494,3 +494,321 @@ export async function streamChatMessage(
     processBlock(buffer.trim());
   }
 }
+
+// ---------------------------------------------------------------------------
+// SIYAJ v2.0 Types & Streaming Clients
+// ---------------------------------------------------------------------------
+
+export interface VerifiedFact {
+  fact_id: string;
+  label: string;
+  value: string;
+  numeric_value?: string | null;
+  unit: string;
+  source_ref: string;
+  category: string;
+  raw_text?: string;
+}
+
+export interface FlaggedNumber {
+  token: string;
+  raw_number: string;
+  value: string;
+  unit: string;
+  context: string;
+  nearest_fact_id: string | null;
+  nearest_fact_label: string;
+  nearest_fact_value: string;
+  nearest_fact_unit: string;
+  nearest_fact_source: string;
+  reason: string;
+}
+
+export interface VerificationReport {
+  status: "VERIFIED" | "FLAGGED" | "BLOCKED" | "PENDING";
+  total_numbers_checked: number;
+  verified_count: number;
+  derived_count?: number;
+  flagged_count: number;
+  verified_numbers?: Array<Record<string, unknown>>;
+  flagged_numbers: FlaggedNumber[];
+  checked_at?: string;
+  error?: string;
+}
+
+export interface PrivacyDiffSegment {
+  line_num: number;
+  before?: string;
+  after: string;
+  tokens_replaced: string[];
+}
+
+export interface PrivacyXRay {
+  entities_by_type: Record<string, number>;
+  entities_raw_keys?: Record<string, number>;
+  total_entities_masked: number;
+  scaling_applied: boolean;
+  original_bytes: number;
+  masked_bytes: number;
+  original_chars: number;
+  masked_chars: number;
+  outbound_leakage: number;
+  diff_segments: PrivacyDiffSegment[];
+  masked_preview: string;
+  original_preview?: string;
+}
+
+export interface WarRoomRiskItem {
+  severity: "CRITICAL" | "HIGH" | "MEDIUM" | "INFO";
+  category: string;
+  title: string;
+  detail: string;
+  fact_ids?: string[];
+}
+
+export interface WarRoomDecisionBrief {
+  winner: string;
+  executive_summary: string;
+  recommendation: string;
+  trade_offs: string[];
+  negotiation_levers: string[];
+  split_award_option: string;
+  cited_facts: string[];
+  action_email?: {
+    to: string[];
+    subject: string;
+    body: string;
+  };
+}
+
+export interface WarRoomStageEvent {
+  stage: string;
+  step_order: number;
+  label?: string;
+  status?: string;
+  duration_ms?: number;
+  engine?: string;
+  model_used?: string;
+  node_name?: string;
+  provider_name?: string;
+  route_path?: string;
+  tokens_per_sec?: number;
+  context_used?: number;
+  context_max?: number;
+  verified_facts?: VerifiedFact[];
+  fact_count?: number;
+  domain_tools_used?: string[];
+  risks?: WarRoomRiskItem[];
+  decision_brief?: WarRoomDecisionBrief;
+  verification_report?: VerificationReport;
+  raw_text?: string;
+  error?: string;
+  // Privacy X-Ray fields on stage 2
+  entities_by_type?: Record<string, number>;
+  total_entities_masked?: number;
+  scaling_applied?: boolean;
+  original_bytes?: number;
+  masked_bytes?: number;
+  original_chars?: number;
+  masked_chars?: number;
+  outbound_leakage?: number;
+  diff_segments?: PrivacyDiffSegment[];
+  masked_preview?: string;
+  original_preview?: string;
+  [key: string]: unknown;
+}
+
+export async function streamWarRoomRun(
+  body: FormData | Record<string, unknown>,
+  handlers: {
+    onRunStart?: (data: { run_id: string; documents: string[]; routing_mode: string; objective: string }) => void;
+    onStageStart?: (data: { stage: string; step_order: number; label: string }) => void;
+    onStageComplete?: (data: WarRoomStageEvent) => void;
+    onRunComplete?: (data: Record<string, unknown>) => void;
+    onError?: (data: { stage?: string; route_path?: string; message: string }) => void;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  const token = getStoredToken();
+  const isForm = body instanceof FormData;
+  const headers: Record<string, string> = {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+  if (!isForm) {
+    headers["Content-Type"] = "application/json";
+  }
+  const resp = await fetch("/api/v1/war-room/run", {
+    method: "POST",
+    headers,
+    body: isForm ? body : JSON.stringify(body),
+    signal,
+  });
+  if (!resp.ok || !resp.body) {
+    let message = `War Room request failed (${resp.status})`;
+    try {
+      const txt = await resp.text();
+      if (txt) {
+        const parsed = JSON.parse(txt);
+        if (parsed?.detail) message = typeof parsed.detail === "string" ? parsed.detail : JSON.stringify(parsed.detail);
+      }
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  const processBlock = (block: string) => {
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    }
+    const dataStr = dataLines.join("\n").trim();
+    if (!dataStr) return;
+    try {
+      const parsed = JSON.parse(dataStr);
+      if (eventName === "run_start") handlers.onRunStart?.(parsed);
+      else if (eventName === "stage_start") handlers.onStageStart?.(parsed);
+      else if (eventName === "stage_complete") handlers.onStageComplete?.(parsed);
+      else if (eventName === "run_complete") handlers.onRunComplete?.(parsed);
+      else if (eventName === "error") handlers.onError?.(parsed);
+    } catch {
+      // ignore malformed frame
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    let idx: number;
+    while ((idx = buffer.indexOf("\n\n")) !== -1) {
+      const frame = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 2);
+      if (frame) processBlock(frame);
+    }
+  }
+  const tail = decoder.decode();
+  if (tail) buffer += tail.replace(/\r\n/g, "\n");
+  if (buffer.trim()) processBlock(buffer.trim());
+}
+
+export interface RadarFlag {
+  id: string;
+  severity: "CRITICAL" | "HIGH" | "INFO";
+  flag_code: string;
+  category: string;
+  field: string;
+  title: string;
+  baseline_value: string;
+  target_value: string;
+  delta_amount: string;
+  delta_pct: string;
+  source_ref_a: string;
+  source_ref_b: string;
+  detail: string;
+}
+
+export interface RadarLineDiff {
+  item: string;
+  sku: string;
+  status: string;
+  qty_a: string;
+  qty_b: string;
+  unit_price_a: string;
+  unit_price_b: string;
+  total_a: string;
+  total_b: string;
+  delta_amount: string;
+  delta_pct: string;
+  currency: string;
+}
+
+export interface RadarIdentityCheck {
+  field: string;
+  label: string;
+  status: "MATCH" | "MISMATCH" | "ONLY_IN_A" | "ONLY_IN_B";
+  baseline_value: string;
+  target_value: string;
+}
+
+export interface RadarCompareResponse {
+  run_id: string;
+  preset: string;
+  filename_a: string;
+  filename_b: string;
+  kpis: {
+    critical_flags: number;
+    high_flags: number;
+    info_flags: number;
+    total_variances: number;
+    price_drift_sar: string;
+    price_drift_pct: string;
+    currency: string;
+    identity_status: "FRAUD_ALERT" | "VERIFIED_MATCH" | "NOT_PRESENT";
+    baseline_total: string;
+    target_total: string;
+    preset: string;
+  };
+  flags: RadarFlag[];
+  line_diffs: RadarLineDiff[];
+  identity_checks: RadarIdentityCheck[];
+  verified_facts: VerifiedFact[];
+  privacy_xray: PrivacyXRay;
+  llm_summary: string;
+  llm_blocked: boolean;
+  llm_error: string;
+  suggested_email: { to: string[]; subject: string; body: string };
+  verification_report: VerificationReport;
+  telemetry: Record<string, unknown>;
+}
+
+export interface AuditRunSummary {
+  run_id: string;
+  module: "war_room" | "radar" | "email_hitl" | "chat";
+  user_id: string;
+  username: string;
+  title: string;
+  timestamp: string;
+  routing_mode: string;
+  route_path: string;
+  model_used: string;
+  verification_status: string;
+  entities_masked: number;
+  outbound_leakage: number;
+  verified_count: number;
+  flagged_count: number;
+  duration_ms: number;
+  tokens_per_sec: number;
+  hitl_draft_id: string;
+  hitl_decision: string;
+  hitl_actor: string;
+  hitl_decided_at: string;
+}
+
+export interface AuditReplayEvent {
+  id: string;
+  step_order: number;
+  stage_key: string;
+  stage_title: string;
+  status: string;
+  timestamp: string;
+  duration_ms: number;
+  payload: Record<string, unknown>;
+  has_encrypted_local_data: boolean;
+}
+
+export interface AuditRunDetail extends AuditRunSummary {
+  privacy_summary: Partial<PrivacyXRay>;
+  masked_payload_snapshot: string;
+  has_encrypted_local_preview: boolean;
+  verified_facts: VerifiedFact[];
+  verification_report: VerificationReport;
+  telemetry: Record<string, unknown>;
+  result_summary: Record<string, unknown>;
+  events: AuditReplayEvent[];
+}

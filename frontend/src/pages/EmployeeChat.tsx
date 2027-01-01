@@ -9,8 +9,11 @@ import {
   Download,
   Eye,
   FileText,
+  GitCompare,
   HardDrive,
+  History,
   Languages,
+  Layers,
   LogOut,
   Mail,
   Menu,
@@ -336,6 +339,7 @@ export const EmployeeChat: React.FC = () => {
     unreadEmailReplies,
     pendingChatPrompt,
     setPendingChatPrompt,
+    setupStatus,
     t,
   } = useApp();
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1002,6 +1006,34 @@ export const EmployeeChat: React.FC = () => {
           </div>
 
           <div className="p-2.5 border-t border-subtle space-y-1.5">
+            <div className="px-1 pt-0.5 text-[10px] font-mono uppercase tracking-wider text-txtmuted">
+              {t("navSuiteLabel")}
+            </div>
+            <button
+              type="button"
+              onClick={() => setMode("war_room")}
+              className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md border border-subtle bg-inputbg text-txtprimary hover:bg-elevated hover:border-strong"
+            >
+              <Layers size={13} strokeWidth={1.5} className="text-[#10B981]" />
+              <span>{t("navWarRoom")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("radar")}
+              className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md border border-subtle bg-inputbg text-txtprimary hover:bg-elevated hover:border-strong"
+            >
+              <GitCompare size={13} strokeWidth={1.5} className="text-[#F59E0B]" />
+              <span>{t("navRadar")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("audit_replay")}
+              className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md border border-subtle bg-inputbg text-txtprimary hover:bg-elevated hover:border-strong"
+            >
+              <History size={13} strokeWidth={1.5} className="text-txtsecondary" />
+              <span>{t("navAuditReplay")}</span>
+            </button>
+            <div className="border-t border-subtle/60 my-1" />
             <button
               type="button"
               onClick={() => setMode("models")}
@@ -1067,7 +1099,9 @@ export const EmployeeChat: React.FC = () => {
             <div className="flex items-center justify-between pt-1.5 px-1 text-xs">
               <div className="min-w-0">
                 <div className="text-txtprimary font-medium truncate">{user?.display_name}</div>
-                <div className="text-[10px] font-mono text-txtmuted uppercase">{user?.role}</div>
+                <div className="text-[10px] font-mono tabular-nums text-txtmuted uppercase">
+                  {user?.role} · v{setupStatus?.version || "2.0.0"}
+                </div>
               </div>
               <button
                 type="button"
