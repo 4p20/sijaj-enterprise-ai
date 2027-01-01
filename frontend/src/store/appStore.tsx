@@ -10,7 +10,7 @@ import {
 import { Lang, TranslationKey, translations } from "../lib/i18n";
 
 export type AdminSection = "overview" | "fleet" | "models" | "knowledge" | "privacy" | "providers" | "audit";
-export type AppMode = "chat" | "models" | "connect" | "email" | "admin";
+export type AppMode = "chat" | "war_room" | "radar" | "audit_replay" | "models" | "connect" | "email" | "admin";
 
 export interface ToastItem {
   id: string;
