@@ -1,5 +1,5 @@
 // SIYAJ Shell-Only Service Worker (NEVER caches sensitive API responses or downloads)
-const CACHE_NAME = "sijaj-shell-v1";
+const CACHE_NAME = "sijaj-shell-v2";
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();

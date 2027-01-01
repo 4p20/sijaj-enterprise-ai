@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 param(
     [switch]$SkipFrontendBuild
 )
@@ -52,14 +52,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start-gateway.
 "@
     Set-Content -Path (Join-Path $AppRoot "Start-SIYAJ.bat") -Value $startBat -Encoding ASCII
 
+    $updateBat = @"
+@echo off
+title SIYAJ - Update to Latest Release
+cd /d %~dp0
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\update-sijaj.ps1"
+pause
+"@
+    Set-Content -Path (Join-Path $AppRoot "Update-SIYAJ.bat") -Value $updateBat -Encoding ASCII
+
     $readmeTxt = @"
-SIYAJ (سياج) — Standalone Desktop App (Windows 10/11)
-=====================================================
+SIYAJ v2.0.0 (سياج) — Standalone Desktop App (Windows 10/11)
+=============================================================
 
 1. Extract this folder anywhere (for example Desktop\SIYAJ).
-2. Double-click Start-SIYAJ.bat (auto-installs Python if needed, creates Desktop shortcut, launches SIYAJ).
-3. Open "Local Models" to download Qwen 2.5 1.5B (fast starter) or import any .gguf file from your PC.
-4. Open "Connect Devices" to link two laptops over the same Wi-Fi OR via Free Internet Server (Cloudflare Tunnel).
+2. Double-click Start-SIYAJ.bat (auto-installs Python if needed, creates Desktop shortcut, launches SIYAJ v2.0.0).
+3. Double-click Update-SIYAJ.bat anytime to pull the latest release from GitHub while preserving gateway\data and .venv.
+4. Open War Room, Red-Flag Radar, or Audit Replay from the sidebar.
 "@
     Set-Content -Path (Join-Path $AppRoot "README-START.txt") -Value $readmeTxt -Encoding UTF8
 

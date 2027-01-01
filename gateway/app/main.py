@@ -106,7 +106,7 @@ def _mount_frontend(application: FastAPI) -> None:
                 return FileResponse(str(candidate))
             index_file = dist_dir / "index.html"
             if index_file.exists():
-                return FileResponse(str(index_file))
+                return FileResponse(str(index_file), headers={"Cache-Control": "no-store"})
         return JSONResponse(
             {
                 "app": config.APP_NAME,
